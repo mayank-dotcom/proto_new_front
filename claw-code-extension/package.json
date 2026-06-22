@@ -1,0 +1,178 @@
+{
+  "name": "claw-code",
+  "displayName": "Claw Code",
+  "description": "AI coding agent with multiple specialized agents — Audit, Explain, Implement, and more. Powered by Rudranex Omniverse.",
+  "version": "0.1.0",
+  "publisher": "clawcode",
+  "icon": "logo.png",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Machine Learning",
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished",
+    "onUri",
+    "onView:claw.chatView",
+    "onCommand:claw.openChat",
+    "onCommand:claw.fixCode",
+    "onCommand:claw.debugCode",
+    "onCommand:claw.switchAgent"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "claw.openChat",
+        "title": "Claw: Open AI Chat Panel"
+      },
+      {
+        "command": "claw.fixCode",
+        "title": "Claw: Fix Selected Code",
+        "icon": "$(wrench)"
+      },
+      {
+        "command": "claw.debugCode",
+        "title": "Claw: Debug Selected Code",
+        "icon": "$(bug)"
+      },
+      {
+        "command": "claw.switchAgent",
+        "title": "Claw: Switch Agent Mode",
+        "icon": "$(symbol-method)"
+      },
+      {
+        "command": "claw.connectAccount",
+        "title": "Claw: Connect Account",
+        "icon": "$(link)"
+      },
+      {
+        "command": "claw.checkConnection",
+        "title": "Claw: Check Account Connection",
+        "icon": "$(check)"
+      },
+      {
+        "command": "claw.showProfile",
+        "title": "Claw: Show Profile",
+        "icon": "$(account)"
+      },
+      {
+        "command": "claw.sendProblemsToRudra",
+        "title": "Claw: Send Problems to Rudra",
+        "icon": "$(error)"
+      }
+    ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "claw.fixCode",
+          "group": "1_modification",
+          "when": "editorHasSelection"
+        },
+        {
+          "command": "claw.debugCode",
+          "group": "1_modification",
+          "when": "editorHasSelection"
+        }
+      ],
+      "editor/title": [
+        {
+          "command": "claw.openChat",
+          "group": "navigation"
+        }
+      ],
+      "view/title": [
+        {
+          "command": "claw.sendProblemsToRudra",
+          "group": "navigation",
+          "when": "view == workbench.panel.markers.view"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "claw.sendProblemsToRudra",
+          "group": "1_claw",
+          "when": "view == workbench.panel.markers.view"
+        }
+      ]
+    },
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "claw-sidebar",
+          "title": "Claw Code",
+          "icon": "$(symbol-method)"
+        }
+      ]
+    },
+    "views": {
+      "claw-sidebar": [
+        {
+          "type": "webview",
+          "id": "claw.chatView",
+          "name": "Claw Chat"
+        },
+        {
+          "type": "webview",
+          "id": "claw.profileView",
+          "name": "Account"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Claw Code",
+      "properties": {
+        "claw.serverUrl": {
+          "type": "string",
+          "default": "https://rudra-omniverse-2-0.onrender.com",
+          "description": "Base URL of the Rudranex backend server API."
+        },
+        "claw.apiKey": {
+          "type": "string",
+          "default": "",
+          "description": "API key for the backend."
+        },
+        "claw.defaultPreset": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "audit",
+            "explain",
+            "implement",
+            "none"
+          ],
+          "default": "auto",
+          "description": "Default agent preset to use."
+        },
+        "claw.defaultModel": {
+          "type": "string",
+          "default": "deepseek/deepseek-chat",
+          "description": "Default LLM model to use."
+        },
+        "claw.maxTurns": {
+          "type": "number",
+          "default": 25,
+          "description": "Maximum conversation turns per session."
+        },
+        "claw.frontendUrl": {
+          "type": "string",
+          "default": "https://www.rudranex.com",
+          "description": "URL of the Rudranex frontend app (used for account login)."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "node esbuild.config.js",
+    "watch": "node esbuild.config.js --watch",
+    "vscode:prepublish": "npm run build"
+  },
+  "devDependencies": {
+    "@types/node": "^26.0.0",
+    "@types/vscode": "^1.125.0",
+    "esbuild": "^0.21.0"
+  }
+}
