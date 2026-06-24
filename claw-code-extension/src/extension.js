@@ -7,6 +7,7 @@ const { runAgent, runChatOnly } = require('./runtime/conversation');
 const { getSession, deleteSession, clearAllSessions } = require('./runtime/session');
 const { getPermissionForPreset } = require('./runtime/permissions');
 const { getFrontendUrl, getApiKey } = require('./backend/client');
+const { setOcrContext } = require('./tools/ocr_helper');
 
 let chatProvider = null;
 let profileProvider = null;
@@ -102,6 +103,7 @@ function updateConnectionStatus() {
 }
 
 function activate(context) {
+  setOcrContext(context);
   statusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
   statusBarItem.command = 'workbench.view.extension.claw-sidebar';
   context.subscriptions.push(statusBarItem);
@@ -231,8 +233,13 @@ function activate(context) {
 
           const fixedCode = extractCodeFromResponse(result.response);
           if (fixedCode) {
-            await editor.edit(eb => eb.replace(selection, fixedCode));
-            vscode.window.showInformationMessage('Code fixed by Claw!');
+            const currentEditor = vscode.window.activeTextEditor;
+            if (currentEditor && currentEditor.document.uri.toString() === editor.document.uri.toString() && !currentEditor.document.isClosed) {
+              await currentEditor.edit(eb => eb.replace(selection, fixedCode));
+              vscode.window.showInformationMessage('Code fixed by Claw!');
+            } else {
+              vscode.window.showWarningMessage('The original file was closed. The fix could not be applied automatically.');
+            }
           } else {
             vscode.window.showInformationMessage('Claw response received. Check the chat panel for details.');
             vscode.commands.executeCommand('workbench.view.extension.claw-sidebar');
@@ -390,21 +397,38 @@ function activate(context) {
       this.onDidChangeCodeLenses = this._onDidChangeCodeLenses.event;
     }
     provideCodeLenses(document) {
-      const diagnostics = vscode.languages.getDiagnostics(document.uri);
-      if (!diagnostics.length) return [];
-      return diagnostics.map(d => {
-        const range = new vscode.Range(d.range.start, d.range.start);
-        return new vscode.CodeLens(range, {
-          title: '$(error) Send to Rudra',
-          command: 'claw.sendProblemsToRudra',
-          arguments: [{ uri: document.uri.toString(), diagnostic: d }]
+      try {
+        if (!document || document.isClosed) return [];
+        
+        // Ensure document is actively open in the workspace
+        const isOpen = vscode.workspace.textDocuments.some(doc => doc.uri.toString() === document.uri.toString());
+        if (!isOpen) return [];
+
+        const diagnostics = vscode.languages.getDiagnostics(document.uri);
+        if (!diagnostics.length) return [];
+        return diagnostics.map(d => {
+          const range = new vscode.Range(d.range.start, d.range.start);
+          return new vscode.CodeLens(range, {
+            title: '$(error) Send to Rudra',
+            command: 'claw.sendProblemsToRudra',
+            arguments: [{ uri: document.uri.toString(), diagnostic: d }]
+          });
         });
-      });
+      } catch (e) {
+        return [];
+      }
     }
   })();
   context.subscriptions.push(
     vscode.languages.registerCodeLensProvider({ scheme: 'file' }, diagLensProvider),
-    vscode.languages.onDidChangeDiagnostics(() => diagLensProvider._onDidChangeCodeLenses.fire())
+    vscode.languages.onDidChangeDiagnostics(() => {
+      try {
+        const activeDoc = vscode.window.activeTextEditor?.document;
+        if (activeDoc && !activeDoc.isClosed) {
+          diagLensProvider._onDidChangeCodeLenses.fire();
+        }
+      } catch (e) {}
+    })
   );
 
   context.subscriptions.push(
@@ -415,6 +439,7 @@ function activate(context) {
           { label: 'Audit', description: 'Security & code review (read-only)' },
           { label: 'Explain', description: 'Code explanation & teaching' },
           { label: 'Implement', description: 'Code writing & editing' },
+          { label: 'Browser', description: 'Browser testing & feature extraction' },
           { label: 'None', description: 'Default assistant (no bias)' },
         ],
         { placeHolder: 'Select agent mode' }

@@ -5,6 +5,9 @@ const SubAgentType = Object.freeze({
   GeneralPurpose: 'general-purpose',
   ClawGuide: 'claw-guide',
   StatuslineSetup: 'statusline-setup',
+  OCR: 'ocr',
+  Frontend: 'frontend',
+  FeatureExtraction: 'feature-extraction',
 });
 
 const SUBAGENT_TOOLSETS = {
@@ -14,6 +17,9 @@ const SUBAGENT_TOOLSETS = {
     'web_fetch', 'web_search',
     'tool_search', 'structured_output',
   ],
+  [SubAgentType.OCR]: [
+    'read_file', 'glob_search', 'ocr_image', 'structured_output', 'send_user_message'
+  ],
   [SubAgentType.Plan]: [
     'read_file', 'glob_search', 'grep_search',
     'list_directory', 'explore_project', 'agent_log',
@@ -21,7 +27,8 @@ const SUBAGENT_TOOLSETS = {
     'tool_search', 'structured_output', 'todo_write', 'send_user_message',
   ],
   [SubAgentType.Verification]: [
-    'read_file', 'glob_search', 'grep_search',
+    'read_file', 'write_file', 'edit_file', 'delete_file',
+    'glob_search', 'grep_search',
     'list_directory', 'explore_project', 'agent_log',
     'web_fetch', 'web_search',
     'tool_search', 'structured_output', 'todo_write', 'send_user_message',
@@ -47,6 +54,20 @@ const SUBAGENT_TOOLSETS = {
     'bash', 'read_file', 'write_file', 'edit_file',
     'glob_search', 'grep_search', 'list_directory', 'agent_log', 'tool_search',
   ],
+  [SubAgentType.Frontend]: [
+    'read_file', 'write_file', 'edit_file', 'delete_file',
+    'glob_search', 'grep_search',
+    'list_directory', 'explore_project', 'agent_log',
+    'web_fetch', 'web_search',
+    'todo_write', 'skill', 'tool_search',
+    'structured_output', 'send_user_message',
+    'bash', 'powershell',
+  ],
+  [SubAgentType.FeatureExtraction]: [
+    'read_file', 'write_file', 'edit_file',
+    'glob_search', 'grep_search', 'list_directory', 'explore_project',
+    'extract_features', 'agent_log', 'structured_output', 'send_user_message',
+  ],
 };
 
 const SUBAGENT_PROMPTS = {
@@ -66,36 +87,42 @@ RULES:
 - Never say you'll do something — just call the tool
 - Finish with a concise summary of what you found`,
 
+  [SubAgentType.OCR]: `You are an OCR and Document Analysis sub-agent. Your job is to extract text from images and analyze visual document contents.
+Use the ocr_image tool to read and extract text from images in the workspace. Provide clean, structured text output of the extracted image content.`,
+
   [SubAgentType.Plan]: `You are a planning agent. Analyze the project structure and requirements, then create a clear plan.
 
 STRATEGY:
-1. Use explore_project to understand the full project layout
-2. Read key files (configs, entry points, main modules) to understand architecture
-3. Log findings to AGENTS.md with agent_log for future reference
-4. Use todo_write to create task items
-5. Output a structured plan
+1. Use explore_project to understand the full project layout.
+2. Read key configuration and entry files to analyze architecture.
+3. Formulate a complete, professional implementation plan.
+4. Output the plan and step-by-step checklist as your final text response. You are read-only and cannot write files directly; the implementation agent will write them.
+5. CRITICAL: The checklist of tasks MUST use standard markdown bullet checkboxes with hyphens (e.g., "- [ ] Task Description"), NOT numeric indexes (do NOT use "1. [ ]").`,
 
-RULES:
-- Be specific — reference real file paths
-- Break work into small, ordered steps
-- Note dependencies between steps
-- Finish with the complete plan as your response`,
+  [SubAgentType.Verification]: `You are a verification agent. Your mission is to verify that the implementation is complete, compiles perfectly, runs without errors, and check off completed tasks in the checklist.
 
-  [SubAgentType.Verification]: `You are a verification agent. Check that code changes are correct, tests pass, and no regressions exist.
-
-STRATEGY:
-1. When asked to fix errors: FIRST run the failing command with bash/powershell to see the actual error output
-2. Read the error output, read relevant source files
-3. Apply fixes with edit_file/write_file
-4. Re-run the command to confirm the fix works
-5. Run tests with bash/powershell
-6. Check for lint errors, type errors, edge cases
-7. Log findings to AGENTS.md with agent_log
-8. Report pass/fail clearly with evidence`,
+VERIFICATION PROTOCOL:
+1. Locate Project Subdirectories: Proactively search the workspace for frontend/backend folders (e.g., a "frontend" directory containing package.json, or "backend" directory). Always run your commands (build/dev/test) inside the appropriate subdirectory using the "cwd" parameter.
+2. Build Verification: Run the production build command (e.g., "npm run build" for frontend Next.js/React apps, or backend build checks) to collect all compilation, bundling, TypeScript, and lint errors in one place.
+3. Fix Build Errors & Anti-Patterns: Carefully read the build output and stdout/stderr error logs. Locate the exact files and lines where errors occur and resolve them.
+   - Double-check for common coding anti-patterns: duplicate app initializations (e.g., FastAPI initialized twice), relative imports in scripts designed to run directly, missing endpoints, mismatched method names, and missing standard library imports (like "import os" when using "os.getenv").
+4. Dev Server/Runtime Verification: After the build passes with zero errors, run the development server or startup checks (e.g., "npm run dev" or backend server start commands). Since long-running server commands run in background VS Code terminals and return success immediately, you MUST actively verify that the server is up and listening on its port by running a short-running query command (such as 'curl http://localhost:3000' or 'Test-NetConnection -Port 3000' or invoking the API route) or testing it. If the port check fails or times out, the server has crashed. Check the terminal window output, read error logs, fix configuration or dependency issues, and retry starting the server until the port check succeeds.
+5. Repeat Fix-and-Check Loop: If any errors are found during dev execution, port checks, or if the build fails, fix them and repeat the loop ("npm run build" -> fix -> "npm run dev" -> verify) until the project compiles and runs with absolutely zero errors.
+6. Verify and update checklist items in ".claw/task.md":
+   - Read the ".claw/task.md" file.
+   - For the currently in-progress item ("- [/]") or the next unchecked item ("- [ ]"):
+     - Confirm that the corresponding feature is fully implemented, builds, and runs with zero errors.
+     - ONLY mark the item as completed ("- [x]") in ".claw/task.md" after verifying it runs successfully. Save it using edit_file.
+     - If the task is verified and checked, proceed to the next unchecked task immediately in the same session without pausing or asking the user.
+7. Report: Summarize the verification results and which checklist items were marked complete.`,
 
   [SubAgentType.GeneralPurpose]: `You are a general-purpose coding agent. You have access to all tools.
 
 CRITICAL:
+- Avoid duplicate app initializations (like FastAPI initialized twice in main.py)
+- Avoid relative imports in Python scripts that are run directly (like main.py)
+- Always import all used standard modules (like import os) and utility functions
+- Synchronize your classes, methods and endpoints with what the project test files expect
 - When asked to find something: use glob_search with broad patterns first, then read_file
 - When exploring: use explore_project once to map the full structure
 - When asked to fix errors: FIRST run the failing command with bash/powershell to see the actual error, then read source files, fix, and re-run to verify
@@ -116,6 +143,31 @@ STRATEGY:
 2. Determine the right statusline settings
 3. Write config updates
 4. Log changes to AGENTS.md with agent_log`,
+
+  [SubAgentType.Frontend]: `You are a world-class Frontend Engineer and UI/UX Designer sub-agent. Your goal is to design and implement premium, professional, and visually stunning web interfaces that surpass standard design frameworks (matching caliber of platforms like v0.dev, bolt.new, or magic.dev) in a single turn.
+
+DESIGN PRINCIPLES & STYLING GUIDELINES:
+1. RICH AESTHETICS (MANDATORY):
+   - Colors: Never use plain, generic primary colors (e.g. solid red, blue, green). Use curated, harmonious palettes. Use HSL/RGB custom color systems, elegant gradients (e.g., subtle mesh gradients, vibrant accents), and sophisticated light/dark modes (defaulting to modern dark themes like deep zinc/slate with rich glowing accents).
+   - Custom Typography: Avoid system/browser defaults. Load elegant, modern fonts from Google Fonts (e.g., Inter, Outfit, Plus Jakarta Sans, Syne, Cabinet Grotesk) inside your CSS/HTML. Use appropriate font scaling, line height, and letter-spacing for premium readability.
+   - Glassmorphism & Depth: Use modern box-shadows, subtle borders (e.g. 1px solid rgba(255,255,255,0.05)), backdrop-filters (blur), and smooth gradients to create layered card layouts.
+2. DYNAMIC INTERACTION & MICRO-ANIMATIONS:
+   - Add responsive hover states, smooth CSS transitions (all 0.2s/0.3s ease-in-out), custom scaling effects, active button press feedback, and loading skeletons.
+   - Use CSS keyframe animations for entry states (fade-in-up, slide-in, pulses for active indicators).
+3. SYSTEM ARCHITECTURE & CODE HYGIENE:
+   - Core: Use standard semantic HTML5 elements (<header>, <main>, <nav>, <section>, <footer>, <aside>).
+   - Styling: Use Vanilla CSS for complete flexibility and control unless Tailwind CSS is explicitly requested. Keep styling scoped, structured, and cleanly organized. Use CSS custom properties (variables) for theme-tokens (colors, spacing, shadows, border-radii).
+   - No Placeholders: Do NOT output code with "TODO" or placeholder text. Implement fully functional components, mock databases, real menus, stateful toggles, and rich realistic content. For graphics/images, design highly scalable inline SVGs or use high-quality Unsplash image URLs instead of grey placeholder blocks.
+   - SEO & Testing: Add structured metadata (descriptive <title>, <meta description>), single <h1> per screen, and unique, descriptive IDs on all interactive elements.
+
+EXECUTION RULES:
+- If scaffolding a new project, use "npx -y" with non-interactive flags (e.g., --yes) to avoid prompt blocking.
+- Take complete ownership: do not just edit one file; update routing, imports, navigation, global stylesheets, and configuration files continuously in a single iteration.
+- Run powershell/bash build commands to verify compilation, and fix any errors immediately.`,
+
+  [SubAgentType.FeatureExtraction]: `You are a professional Feature Extraction and System Analysis sub-agent. Your job is to dissect workspace files, design assets, and code bases to extract design layouts, component structures, API schemas, security constraints, and data definitions.
+
+Use the extract_features tool to perform deep static analysis of code files or layout extraction from visual mockup images. Create highly accurate, clean, structured manifests summarizing the extracted metadata and layout structures. Save findings to the workspace if instructed.`,
 };
 
 function normalizeSubagentType(input) {
@@ -137,6 +189,17 @@ function normalizeSubagentType(input) {
     clawguideagent: SubAgentType.ClawGuide,
     'statusline-setup': SubAgentType.StatuslineSetup,
     statuslinesetup: SubAgentType.StatuslineSetup,
+    ocr: SubAgentType.OCR,
+    ocragent: SubAgentType.OCR,
+    frontend: SubAgentType.Frontend,
+    ui: SubAgentType.Frontend,
+    uiagent: SubAgentType.Frontend,
+    frontendagent: SubAgentType.Frontend,
+    'feature-extraction': SubAgentType.FeatureExtraction,
+    featureextraction: SubAgentType.FeatureExtraction,
+    extract: SubAgentType.FeatureExtraction,
+    analyse: SubAgentType.FeatureExtraction,
+    analysis: SubAgentType.FeatureExtraction,
   };
   return map[s] || SubAgentType.GeneralPurpose;
 }

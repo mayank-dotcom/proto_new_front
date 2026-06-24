@@ -37,8 +37,14 @@ function appendToAgentsMd(section, content, sessionId) {
     if (!filePath) return false;
     ensureClawDir();
     const timestamp = new Date().toISOString().replace('T', ' ').slice(0, 19);
-    const sessionTag = sessionId ? ` *(session: ${sessionId.slice(0, 8)})*` : '';
-    const entry = `\n### ${section} ${sessionTag} — ${timestamp}\n${content}\n`;
+    
+    // Extract first line of content for a clean, short summary description
+    let firstLine = content.trim().split('\n')[0].replace(/^[-*\s`]+|[`]+$/g, '');
+    if (firstLine.length > 80) {
+      firstLine = firstLine.slice(0, 77) + '...';
+    }
+    
+    const entry = `\n<details>\n<summary><b>[${section}]</b> ${firstLine} — ${timestamp}</summary>\n\n${content}\n\n</details>\n`;
     fs.appendFileSync(filePath, entry, 'utf8');
     return true;
   } catch (e) {

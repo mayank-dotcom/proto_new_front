@@ -201,6 +201,7 @@ const SYSTEM_PATHS = [
 ];
 
 function extractFirstCommand(command) {
+  if (!command || typeof command !== 'string') return '';
   const trimmed = command.trim();
   let remaining = trimmed;
 
@@ -525,9 +526,27 @@ function isCharBoundary(s, i) {
 let _activeProcess = null;
 let _terminals = [];
 
+function killProcessTree(child) {
+  if (!child) return;
+  if (process.platform === 'win32') {
+    try {
+      const { exec } = require('child_process');
+      exec(`taskkill /F /T /PID ${child.pid}`, (err) => {
+        if (err) {
+          try { child.kill(); } catch (_) {}
+        }
+      });
+    } catch (_) {
+      try { child.kill(); } catch (_) {}
+    }
+  } else {
+    try { child.kill(); } catch (_) {}
+  }
+}
+
 function killActiveProcess() {
   if (_activeProcess) {
-    try { _activeProcess.kill(); } catch (_) {}
+    killProcessTree(_activeProcess);
     _activeProcess = null;
   }
 }
@@ -559,27 +578,135 @@ function resolveCwd(cwd) {
  * These should be shown in a VS Code terminal instead of captured via spawn.
  */
 function isLongRunningCommand(command) {
-  var first = extractFirstCommand(command);
-  // npm run <script> (like npm run dev, npm run start)
+  if (!command) return false;
+  const cmdLower = command.toLowerCase().trim();
+  
+  // Check common long-running servers and background services
+  if (cmdLower.includes('redis-server') || 
+      cmdLower.includes('celery') || 
+      cmdLower.includes('uvicorn') || 
+      cmdLower.includes('gunicorn') || 
+      cmdLower.includes('fastapi run') ||
+      cmdLower.includes('fastapi dev') ||
+      cmdLower.includes('flask run') ||
+      cmdLower.includes('python -m uvicorn') ||
+      cmdLower.includes('python3 -m uvicorn') ||
+      cmdLower.includes('python -m celery') ||
+      cmdLower.includes('python3 -m celery') ||
+      cmdLower.includes('django-admin runserver') ||
+      cmdLower.includes('manage.py runserver') ||
+      cmdLower.includes('http.server') ||
+      cmdLower.includes('http-server') ||
+      cmdLower.includes('live-server') ||
+      cmdLower.includes('browser-sync') ||
+      cmdLower.includes('nodemon')) {
+    return true;
+  }
+
+  // If it runs a known server filename in python or node, and contains server keywords
+  const isServerFile = cmdLower.includes('main.py') || 
+                       cmdLower.includes('app.py') || 
+                       cmdLower.includes('server.py') || 
+                       cmdLower.includes('server.js') || 
+                       cmdLower.includes('app.js');
+  const hasServerKeyword = cmdLower.includes('run') || 
+                           cmdLower.includes('start') || 
+                           cmdLower.includes('dev') || 
+                           cmdLower.includes('serve') || 
+                           cmdLower.includes('server') ||
+                           cmdLower.includes('python') ||
+                           cmdLower.includes('node');
+  
+  if (isServerFile && hasServerKeyword) {
+    if (!cmdLower.includes('install') && !cmdLower.includes('build') && !cmdLower.includes('test') && !cmdLower.includes('lint')) {
+      return true;
+    }
+  }
+
+  const first = extractFirstCommand(command);
+  
+  // For package managers (npm, yarn, pnpm, bun)
   if (first === 'npm' || first === 'yarn' || first === 'pnpm' || first === 'bun') {
-    var parts = command.split(/\s+/);
-    var second = parts[1] || '';
+    const parts = command.split(/\s+/);
+    let scriptName = '';
+    
+    // Find the script name (skip "run" and flags)
+    for (let i = 1; i < parts.length; i++) {
+      const part = parts[i].toLowerCase();
+      if (part === 'run') continue;
+      if (part.startsWith('-')) continue;
+      scriptName = part;
+      break;
+    }
+    
+    // If we have a script name, check if it matches typical short/long running scripts
+    if (scriptName) {
+      const shortRunningScripts = ['build', 'test', 'lint', 'format', 'typecheck', 'compile', 'check'];
+      if (shortRunningScripts.includes(scriptName)) {
+        return false;
+      }
+      
+      const longRunningScripts = ['dev', 'start', 'watch', 'serve', 'server', 'debug'];
+      if (longRunningScripts.includes(scriptName)) {
+        return true;
+      }
+    }
+    
+    // Fallback behavior if scriptName is empty or unrecognized
+    const second = parts[1] || '';
     return second === 'run' || second === 'start' || second === 'dev';
   }
+  
   // Direct long-running server/watcher commands
   if (['nodemon', 'webpack-dev-server', 'live-server', 'http-server',
        'browser-sync', 'json-server', 'ts-node-dev', 'tsx',
-       'vite', 'serve', 'next', 'nuxt', 'parcel'].indexOf(first) >= 0) {
+       'vite', 'serve', 'next', 'nuxt', 'parcel', 'fastapi', 'uvicorn', 'celery'].indexOf(first) >= 0) {
+    // Exception: next build is not long-running
+    const parts = command.split(/\s+/);
+    if (first === 'next' && parts[1] === 'build') {
+      return false;
+    }
     return true;
   }
   return false;
 }
 
 /**
+ * Probe TCP listening ports using netstat.
+ */
+function getListeningPorts() {
+  return new Promise((resolve) => {
+    const { exec } = require('child_process');
+    exec('netstat -an', { windowsHide: true }, (err, stdout) => {
+      if (err) {
+        resolve(new Set());
+        return;
+      }
+      const ports = new Set();
+      const lines = stdout.split(/\r?\n/);
+      for (const line of lines) {
+        if (line.toUpperCase().includes('LISTEN')) {
+          const match = line.match(/(?:[:.])(\d+)\s+\S+\s+LISTEN/i);
+          if (match) {
+            ports.add(parseInt(match[1], 10));
+          } else {
+            const match2 = line.match(/[:.](\d+)\s+/);
+            if (match2) {
+              ports.add(parseInt(match2[1], 10));
+            }
+          }
+        }
+      }
+      resolve(ports);
+    });
+  });
+}
+
+/**
  * Run a long-running command in a VS Code terminal instead of capturing output.
  * Creates a new terminal, shows it, and sends the command.
  */
-function runInTerminal(command, options) {
+async function runInTerminal(command, options) {
   var cwd = undefined;
   if (options && options.cwd) {
     cwd = options.cwd;
@@ -587,12 +714,19 @@ function runInTerminal(command, options) {
     var folder = vscode.workspace.workspaceFolders ? vscode.workspace.workspaceFolders[0] : undefined;
     if (folder) cwd = folder.uri.fsPath;
   }
+
+  // Capture active ports before running the command
+  const portsBefore = await getListeningPorts();
+
   var terminalName = 'Claw: ' + command.slice(0, 40);
   var terminal = vscode.window.createTerminal({ name: terminalName, cwd: cwd });
   _terminals.push(terminal);
-  terminal.onDidClose(function() {
-    var idx = _terminals.indexOf(terminal);
-    if (idx >= 0) _terminals.splice(idx, 1);
+  const disposable = vscode.window.onDidCloseTerminal(function(closedTerminal) {
+    if (closedTerminal === terminal) {
+      const idx = _terminals.indexOf(terminal);
+      if (idx >= 0) _terminals.splice(idx, 1);
+      disposable.dispose();
+    }
   });
   terminal.show();
   terminal.sendText(command);
@@ -603,8 +737,34 @@ function runInTerminal(command, options) {
     }, { once: true });
   }
 
+  // Monitor for new ports for up to 5 seconds
+  let newPorts = [];
+  const startTime = Date.now();
+  while (Date.now() - startTime < 5000) {
+    const portsAfter = await getListeningPorts();
+    newPorts = [...portsAfter].filter(p => !portsBefore.has(p));
+    if (newPorts.length > 0) {
+      break;
+    }
+    await new Promise(r => setTimeout(r, 1000));
+  }
+
+  let statusMsg = '';
+  if (newPorts.length > 0) {
+    statusMsg = `\n[VERIFIED] Server started and is listening on port(s): ${newPorts.join(', ')}`;
+  } else {
+    const commonPorts = [3000, 3001, 5000, 5173, 8000, 8001, 8080, 8082, 8501, 9000];
+    const portsAfter = await getListeningPorts();
+    const activeCommon = commonPorts.filter(p => portsAfter.has(p));
+    if (activeCommon.length > 0) {
+      statusMsg = `\n[INFO] No *new* ports detected, but common server port(s) are currently listening: ${activeCommon.join(', ')}. The server may be running on one of these, or the port was already occupied.`;
+    } else {
+      statusMsg = `\n[WARNING] No active port bindings detected for this server command after 5 seconds. The server might have failed to start or crashed. Please inspect the VS Code Terminal named "${terminalName}" to check for compilation or runtime errors.`;
+    }
+  }
+
   return {
-    output: '[Running in VS Code terminal: ' + command + ']',
+    output: '[Running in VS Code terminal: ' + command + ']' + statusMsg,
     stdout: '',
     stderr: '',
     exitCode: 0,
@@ -645,6 +805,13 @@ async function runPowerShell(command, options = {}) {
  * process running in the background.
  */
 async function runInChildProcess(command, shell, shellFlags, options = {}) {
+  if (!command || typeof command !== 'string') {
+    return {
+      output: `[Error: command must be a non-empty string]`,
+      stdout: '', stderr: `[Error: command must be a non-empty string]`,
+      exitCode: -1, done: true, reason: 'error',
+    };
+  }
   const { cwd, waitFor = 10, maxWait = 60, signal, permissionMode } = options;
 
   const effectiveMode = permissionMode || PermissionLevel.WorkspaceWrite;
@@ -658,7 +825,7 @@ async function runInChildProcess(command, shell, shellFlags, options = {}) {
   }
 
   const spawnCwd = resolveCwd(cwd);
-  const maxMs = Math.min((maxWait || 60) * 1000, 300_000);
+  const waitMs = Math.min((maxWait || 600) * 1000, 600_000);
   let resolved = false;
 
   return new Promise((resolve) => {
@@ -717,7 +884,7 @@ async function runInChildProcess(command, shell, shellFlags, options = {}) {
     // Abort signal handling
     if (signal) {
       signal.addEventListener('abort', () => {
-        try { child.kill(); } catch (_) {}
+        killProcessTree(child);
         finish({
           output: truncateOutput(stdout || stderr) + '\n[Aborted]',
           stdout: truncateOutput(stdout),
@@ -731,21 +898,22 @@ async function runInChildProcess(command, shell, shellFlags, options = {}) {
       }, { once: true });
     }
 
-    // Return early for long-running processes — don't kill, keep running
+    // Terminate command execution if it times out
     setTimeout(() => {
       if (!resolved) {
+        killProcessTree(child);
         finish({
-          output: truncateOutput(stdout || stderr) + '\n[Process still running — output shown so far]',
+          output: truncateOutput(stdout || stderr) + '\n[Process timed out after ' + (maxWait || 600) + ' seconds and was terminated]',
           stdout: truncateOutput(stdout),
           stderr: truncateOutput(stderr),
-          exitCode: null,
-          done: false,
+          exitCode: -1,
+          done: true,
           reason: 'timeout',
           validation,
           warn: validation.result === ValidationResult.Warn ? validation.message : undefined,
         }, 'timeout');
       }
-    }, maxMs);
+    }, waitMs);
   });
 }
 

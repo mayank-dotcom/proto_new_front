@@ -36,7 +36,7 @@ function getApiKey() {
   return key;
 }
 
-function makeRequest(urlStr, method, headers, body) {
+function makeRequest(urlStr, method, headers, body, timeoutMs = 30000) {
   return new Promise((resolve, reject) => {
     try {
       const parsedUrl = new URL(urlStr);
@@ -49,10 +49,17 @@ function makeRequest(urlStr, method, headers, body) {
         headers,
       };
       if (body) options.headers['Content-Length'] = Buffer.byteLength(typeof body === 'string' ? body : JSON.stringify(body));
+      
+      let timer = setTimeout(() => {
+        req.destroy();
+        reject(new Error('Request timeout'));
+      }, timeoutMs);
+
       const req = client.request(options, (res) => {
         let data = '';
         res.on('data', chunk => { data += chunk; });
         res.on('end', () => {
+          clearTimeout(timer);
           if (res.statusCode >= 200 && res.statusCode < 300) {
             try { resolve(JSON.parse(data)); }
             catch (e) { resolve(data); }
@@ -65,10 +72,9 @@ function makeRequest(urlStr, method, headers, body) {
             }
           }
         });
-        res.on('error', reject);
+        res.on('error', (e) => { clearTimeout(timer); reject(e); });
       });
-      req.setTimeout(300000, () => { req.destroy(); reject(new Error('Request timeout')); });
-      req.on('error', reject);
+      req.on('error', (e) => { clearTimeout(timer); reject(e); });
       if (body) req.write(typeof body === 'string' ? body : JSON.stringify(body));
       req.end();
     } catch (e) { reject(e); }
@@ -88,8 +94,33 @@ async function chatCompletion({ messages, model, tools, signal, onToken }) {
     'User-Agent': 'ClawCode/1.0',
   };
 
+  let modelToUse = model;
+  if (!modelToUse) {
+    const vscode = require('vscode');
+    const config = vscode.workspace.getConfiguration('claw');
+    modelToUse = config.get('defaultModel') || DEFAULT_MODEL;
+  }
+
+  // Detect image payloads to upgrade model if needed
+  let hasImages = false;
+  if (messages && Array.isArray(messages)) {
+    for (const msg of messages) {
+      if (Array.isArray(msg.content)) {
+        if (msg.content.some(part => part.type === 'image_url')) {
+          hasImages = true;
+          break;
+        }
+      }
+    }
+  }
+
+  if (hasImages && (modelToUse.includes('deepseek') || modelToUse === DEFAULT_MODEL)) {
+    console.log(`[claw] Upgrading model to openai/gpt-4o-mini for multimodal input`);
+    modelToUse = 'openai/gpt-4o-mini';
+  }
+
   const body = {
-    model: model || DEFAULT_MODEL,
+    model: modelToUse,
     messages,
     stream: !!onToken,
   };
@@ -111,7 +142,7 @@ async function chatCompletion({ messages, model, tools, signal, onToken }) {
   }
 
   console.log(`[claw] chatCompletion: calling makeRequest (non-streaming)`);
-  const result = await makeRequest(url, 'POST', headers, encodedPayload);
+  const result = await makeRequest(url, 'POST', headers, encodedPayload, 180000);
   console.log(`[claw] chatCompletion: makeRequest done`, result ? (result.content ? result.content.slice(0, 50) : (result.choices ? 'has choices' : 'no content')) : 'null');
   return result;
 }
@@ -132,18 +163,28 @@ function streamChatCompletion(url, headers, bodyStr, signal, onToken) {
       headers['Content-Length'] = Buffer.byteLength(bodyStr);
 
       let aborted = false;
+      let connectionTimeout = setTimeout(() => {
+        aborted = true;
+        req.destroy();
+        reject(new Error('Connection timeout: Failed to connect to server within 180 seconds.'));
+      }, 180000);
+
       if (signal) {
         if (signal.aborted) {
+          clearTimeout(connectionTimeout);
           return reject(new Error('Request cancelled'));
         }
         signal.addEventListener('abort', () => {
           aborted = true;
+          clearTimeout(connectionTimeout);
           req.destroy();
           reject(new Error('Request cancelled'));
         });
       }
 
       const req = client.request(options, (res) => {
+        clearTimeout(connectionTimeout);
+
         const contentType = (res.headers['content-type'] || '').toLowerCase();
         const isOK = res.statusCode >= 200 && res.statusCode < 300;
 
@@ -155,8 +196,21 @@ function streamChatCompletion(url, headers, bodyStr, signal, onToken) {
           let sseEventCount = 0;
           const toolCallsAccum = {};
 
+          let responseTimeout = setTimeout(() => {
+            aborted = true;
+            req.destroy();
+            reject(new Error('Inactivity timeout: No tokens received from server for 180 seconds.'));
+          }, 180000);
+
           res.on('data', (chunk) => {
             if (aborted) return;
+            clearTimeout(responseTimeout);
+            responseTimeout = setTimeout(() => {
+              aborted = true;
+              req.destroy();
+              reject(new Error('Inactivity timeout: No tokens received from server for 180 seconds.'));
+            }, 180000);
+
             buffer += chunk.toString();
             const lines = buffer.split('\n');
             buffer = lines.pop() || '';
@@ -199,6 +253,7 @@ function streamChatCompletion(url, headers, bodyStr, signal, onToken) {
           });
 
           res.on('end', () => {
+            clearTimeout(responseTimeout);
             console.log(`[claw] SSE stream ended. Events: ${sseEventCount}, content.length: ${fullContent.length}`);
             if (aborted) return;
             const toolCalls = Object.values(toolCallsAccum).filter(tc => tc.function.name);
@@ -209,11 +264,30 @@ function streamChatCompletion(url, headers, bodyStr, signal, onToken) {
             }
           });
 
-          res.on('error', (e) => { if (!aborted) reject(e); });
+          res.on('error', (e) => {
+            clearTimeout(responseTimeout);
+            if (!aborted) reject(e);
+          });
         } else {
+          let responseTimeout = setTimeout(() => {
+            aborted = true;
+            req.destroy();
+            reject(new Error('Inactivity timeout: No response received from server for 180 seconds.'));
+          }, 180000);
+
           let data = '';
-          res.on('data', (chunk) => { data += chunk; });
+          res.on('data', (chunk) => {
+            if (aborted) return;
+            clearTimeout(responseTimeout);
+            responseTimeout = setTimeout(() => {
+              aborted = true;
+              req.destroy();
+              reject(new Error('Inactivity timeout: No response received from server for 180 seconds.'));
+            }, 180000);
+            data += chunk;
+          });
           res.on('end', () => {
+            clearTimeout(responseTimeout);
             if (aborted) return;
             console.log(`[claw] Non-SSE response received. status=${res.statusCode}, data.length=${data.length}`);
             if (!isOK) {
@@ -240,12 +314,17 @@ function streamChatCompletion(url, headers, bodyStr, signal, onToken) {
               resolve({ content: '', finishReason: 'stop' });
             }
           });
-          res.on('error', (e) => { if (!aborted) reject(e); });
+          res.on('error', (e) => {
+            clearTimeout(responseTimeout);
+            if (!aborted) reject(e);
+          });
         }
       });
 
-      req.setTimeout(600000, () => { req.destroy(); if (!aborted) reject(new Error('Request timeout')); });
-      req.on('error', (e) => { if (!aborted) reject(e); });
+      req.on('error', (e) => {
+        clearTimeout(connectionTimeout);
+        if (!aborted) reject(e);
+      });
       req.write(bodyStr);
       req.end();
     } catch (e) { reject(e); }
@@ -278,7 +357,7 @@ async function checkApiKey() {
     const result = await makeRequest(`${baseUrl}/api/v1/user/profile`, 'GET', {
       'x-api-key': apiKey,
       'User-Agent': 'ClawCode/1.0',
-    });
+    }, null, 45000);
     if (result && result.success && result.user) {
       return result.user;
     }

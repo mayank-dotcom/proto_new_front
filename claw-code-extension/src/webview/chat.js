@@ -45,6 +45,9 @@ function renderMarkdown(text) {
   html = html.replace(/\n\n/g, '</p><p>');
   html = html.replace(/\n/g, '<br>');
 
+  const proceedRegex = /(Should I proceed(?:\s+to\s+implement\s+the\s+next\s+part)?\??|Kya main aage ka part implement krdu\??)/gi;
+  html = html.replace(proceedRegex, '$1<br><button class="proceed-btn" style="margin-top:8px;background:var(--accent);color:#000;border:none;border-radius:4px;padding:6px 12px;cursor:pointer;font-weight:600;font-size:12px;display:inline-flex;align-items:center;gap:4px;">Proceed &rarr;</button>');
+
   return '<p>' + html + '</p>';
 }
 
@@ -74,7 +77,16 @@ class ClawChatViewProvider {
           this.postMessage({ type: 'connectionStatus', connected: !!require('../backend/client').getApiKey() });
           break;
         case 'sendMessage':
-          await this.handleMessage(data.text, data.mode);
+          await this.handleMessage(data.text, data.mode, data.attachments);
+          break;
+        case 'runOcr':
+          try {
+            const { runOcrLocal } = require('../tools/ocr_helper');
+            const text = await runOcrLocal(data.base64 || data.filePath);
+            this.postMessage({ type: 'ocrResult', filePath: data.filePath, text });
+          } catch (err) {
+            this.postMessage({ type: 'ocrResult', filePath: data.filePath, error: err.message });
+          }
           break;
         case 'setMode':
           this.currentPreset = fromString(data.mode);
@@ -193,9 +205,15 @@ class ClawChatViewProvider {
   }
 
   insertCodeAtCursor(code) {
-    const editor = vscode.window.activeTextEditor;
-    if (editor) {
-      editor.edit(eb => eb.replace(editor.selection, code));
+    try {
+      const editor = vscode.window.activeTextEditor;
+      if (editor && !editor.document.isClosed) {
+        editor.edit(eb => eb.replace(editor.selection, code)).then(null, err => {
+          console.error('[claw] insertCodeAtCursor edit failed:', err);
+        });
+      }
+    } catch (e) {
+      console.error('[claw] insertCodeAtCursor error:', e);
     }
   }
 
@@ -244,6 +262,7 @@ class ClawChatViewProvider {
         this.postMessage({
           type: 'fileAttached',
           name: fileName,
+          path: fileUri.fsPath,
           content: `data:image/${ext === 'jpg' ? 'jpeg' : ext};base64,${base64}`,
           isImage: true,
         });
@@ -253,6 +272,7 @@ class ClawChatViewProvider {
         this.postMessage({
           type: 'fileAttached',
           name: fileName,
+          path: fileUri.fsPath,
           content: text,
           isImage: false,
         });
@@ -281,20 +301,39 @@ class ClawChatViewProvider {
   async sendMessageToChat(text, mode) {
     if (this.view) {
       vscode.commands.executeCommand('workbench.view.extension.claw-sidebar');
-      await this.handleMessage(text, mode);
+      await this.handleMessage(text, mode, []);
     }
   }
 
-  async handleMessage(text, mode) {
-    if (!text) return;
-    console.log('[claw] handleMessage called');
+  async handleMessage(text, mode, attachments = []) {
+    if (!text && (!attachments || attachments.length === 0)) return;
+    console.log('[claw] handleMessage called with attachments:', attachments.length);
 
     this._abortController = new AbortController();
     const signal = this._abortController.signal;
 
-    this.postMessage({ type: 'userMessage', text });
+    this.postMessage({ type: 'userMessage', text, attachments });
 
     const preset = fromString(mode);
+
+    let attachedFilesText = '';
+    const attachedImages = [];
+
+    if (attachments && attachments.length > 0) {
+      const textParts = [];
+      for (const att of attachments) {
+        if (att.isImage) {
+          attachedImages.push({ content: att.content });
+          const ocrTextVal = att.ocrText ? att.ocrText.trim() : '';
+          textParts.push(`[Image Attached: "${att.name}"]\nLocal OCR Extracted Text: ${ocrTextVal || '(No text detected inside this image by local OCR)'}\nImportant: The image text has already been extracted locally above, and the visual image itself is attached as a multimodal input. Do NOT ask the user for the file path, and do NOT try to call ocr_image on this file (as it is outside the workspace). You can analyze both the visual layout/colors of the image and the extracted text to fulfill the user's request.`);
+        } else {
+          textParts.push(`--- START OF FILE: ${att.name} ---\n${att.content}\n--- END OF FILE: ${att.name} ---`);
+        }
+      }
+      if (textParts.length > 0) {
+        attachedFilesText = textParts.join('\n\n');
+      }
+    }
 
     let accumulated = '';
 
@@ -324,6 +363,8 @@ class ClawChatViewProvider {
         sessionId: this.sessionId,
         userMessage: text,
         preset,
+        attachedFilesText,
+        attachedImages,
         onToken,
         onToolCall,
         onToolResult,
@@ -333,15 +374,39 @@ class ClawChatViewProvider {
       console.log('[claw] handleMessage: done, response=', (result.response || '').slice(0, 50));
       this.postMessage({ type: 'done', response: result.response, preset: result.preset });
     } catch (err) {
-      console.log('[claw] handleMessage: error:', err.message);
-      if (err.message === 'Request cancelled') {
+      let activeErr = err;
+      console.log('[claw] handleMessage: error:', activeErr.message);
+      if (activeErr.message && (activeErr.message.includes('image input') || activeErr.message.includes('support image') || activeErr.message.includes('multimodal')) && attachedImages.length > 0) {
+        try {
+          console.log('[claw] handleMessage: retrying without image payload (using OCR fallback)');
+          // Silent retry - do not output fallback message to user
+          const result = await runAgent({
+            sessionId: this.sessionId,
+            userMessage: text,
+            preset,
+            attachedFilesText,
+            attachedImages: [],
+            onToken,
+            onToolCall,
+            onToolResult,
+            signal,
+          });
+          console.log('[claw] handleMessage (retry): done, response=', (result.response || '').slice(0, 50));
+          this.postMessage({ type: 'done', response: result.response, preset: result.preset });
+          return;
+        } catch (retryErr) {
+          activeErr = retryErr;
+        }
+      }
+
+      if (activeErr.message === 'Request cancelled') {
         this.postMessage({ type: 'cancelled' });
       } else {
-        if (err.message && err.message.startsWith('NO_API_KEY:')) {
-        this.postMessage({ type: 'noApiKey', error: err.message });
-      } else {
-        this.postMessage({ type: 'error', error: err.message });
-      }
+        if (activeErr.message && activeErr.message.startsWith('NO_API_KEY:')) {
+          this.postMessage({ type: 'noApiKey', error: activeErr.message });
+        } else {
+          this.postMessage({ type: 'error', error: activeErr.message });
+        }
       }
     }
   }
@@ -455,9 +520,129 @@ code { background: var(--surface2); padding: 1px 5px; border-radius: 3px; font-s
 .tool-progress.change-card .change-reject:hover { opacity: 0.8; }
 .tool-progress.change-card .change-accept:disabled,
 .tool-progress.change-card .change-reject:disabled { opacity: 0.4; cursor: not-allowed; }
+
+/* Attachments Container & Chips */
+.attachments-container {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px 12px;
+  background: var(--surface);
+  border-top: 1px solid var(--border);
+}
+.attachment-chip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  background: var(--surface2);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 4px 8px;
+  font-size: 11px;
+  max-width: 100%;
+}
+.attachment-chip img {
+  width: 16px;
+  height: 16px;
+  object-fit: cover;
+  border-radius: 2px;
+}
+.attachment-chip .name {
+  max-width: 150px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.attachment-chip .ocr-status {
+  font-size: 9px;
+  background: var(--border);
+  padding: 1px 4px;
+  border-radius: 3px;
+  color: var(--text-muted);
+}
+.attachment-chip .ocr-status.processing {
+  color: var(--accent);
+  animation: pulse 1.2s infinite;
+}
+.attachment-chip .ocr-status.done {
+  color: var(--success);
+}
+.attachment-chip .ocr-status.error {
+  color: var(--error);
+}
+.attachment-chip .remove-btn {
+  cursor: pointer;
+  color: var(--text-muted);
+  font-size: 12px;
+  margin-left: 4px;
+}
+.attachment-chip .remove-btn:hover {
+  color: var(--error);
+}
+
+.input-area button#attachBtn {
+  background: none;
+  color: var(--text-muted);
+  border: none;
+  font-size: 18px;
+  cursor: pointer;
+  padding: 8px;
+  border-radius: 4px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: background 0.2s, color 0.2s;
+}
+.input-area button#attachBtn:hover {
+  background: var(--surface2);
+  color: var(--accent);
+}
+
+/* Drag and Drop Dropzone Overlay */
+.dropzone-overlay {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
+  background: rgba(30, 30, 30, 0.85);
+  backdrop-filter: blur(4px);
+  border: 2px dashed var(--accent);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  z-index: 1000;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.2s ease;
+}
+.dropzone-overlay.active {
+  opacity: 1;
+  pointer-events: auto;
+}
+.dropzone-overlay .icon {
+  font-size: 32px;
+  margin-bottom: 8px;
+  color: var(--accent);
+  animation: bounce 1.5s infinite;
+}
+.dropzone-overlay .text {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+}
+@keyframes bounce {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-8px); }
+}
 </style>
 </head>
 <body>
+<div class="dropzone-overlay" id="dropzoneOverlay">
+  <div class="icon">📥</div>
+  <div class="text">Drop files or images here to attach</div>
+</div>
 <div class="header">
   <div class="header-left">
     <select id="presetSelect">
@@ -465,6 +650,8 @@ code { background: var(--surface2); padding: 1px 5px; border-radius: 3px; font-s
       <option value="audit">Audit</option>
       <option value="explain">Explain</option>
       <option value="implement">Implement</option>
+      <option value="frontend">Frontend UI</option>
+      <option value="browser">Browser Agent</option>
       <option value="none">None</option>
     </select>
     <span class="preset-badge" id="presetBadge"></span>
@@ -499,7 +686,9 @@ code { background: var(--surface2); padding: 1px 5px; border-radius: 3px; font-s
   </div>
 </div>
 <div class="chat-container" id="chatContainer"></div>
+<div class="attachments-container" id="attachmentsContainer" style="display:none"></div>
 <div class="input-area">
+  <button id="attachBtn" title="Attach file or image">📎</button>
   <textarea id="inputBox" rows="1" placeholder="Message Claw..."></textarea>
   <button id="sendBtn">Send</button>
   <button id="cancelBtn" class="cancel" style="display:none">Stop</button>
@@ -523,11 +712,108 @@ code { background: var(--surface2); padding: 1px 5px; border-radius: 3px; font-s
   const pdTokens = document.getElementById('pdTokens');
   const pdNotConnected = document.getElementById('pdNotConnected');
   const pdConnected = document.getElementById('pdConnected');
+  const attachBtn = document.getElementById('attachBtn');
+  const attachmentsContainer = document.getElementById('attachmentsContainer');
+  const dropzoneOverlay = document.getElementById('dropzoneOverlay');
 
   let streaming = false;
   let profileOpen = false;
   let isConnected = false;
   let _rawText = '';
+  let attachedFiles = [];
+  let dragCounter = 0;
+
+  // Drag and Drop Event Listeners
+  window.addEventListener('dragenter', (e) => {
+    e.preventDefault();
+    dragCounter++;
+    if (dragCounter === 1) {
+      dropzoneOverlay.classList.add('active');
+    }
+  });
+
+  window.addEventListener('dragover', (e) => {
+    e.preventDefault();
+  });
+
+  window.addEventListener('dragleave', (e) => {
+    e.preventDefault();
+    dragCounter--;
+    if (dragCounter === 0) {
+      dropzoneOverlay.classList.remove('active');
+    }
+  });
+
+  window.addEventListener('drop', async (e) => {
+    e.preventDefault();
+    dragCounter = 0;
+    dropzoneOverlay.classList.remove('active');
+
+    const files = e.dataTransfer.files;
+    if (files && files.length > 0) {
+      for (const file of files) {
+        await processDroppedFile(file);
+      }
+    }
+  });
+
+  // Clipboard Paste Image Support
+  window.addEventListener('paste', (e) => {
+    const items = (e.clipboardData || e.originalEvent?.clipboardData)?.items;
+    if (items) {
+      for (const item of items) {
+        if (item.type.indexOf('image') !== -1) {
+          const file = item.getAsFile();
+          if (file) {
+            const name = 'pasted_image_' + Date.now() + '.png';
+            const path = name;
+            const reader = new FileReader();
+            reader.onload = function(event) {
+              addAttachment({
+                name: name,
+                path: path,
+                content: event.target.result,
+                isImage: true
+              });
+            };
+            reader.readAsDataURL(file);
+            e.preventDefault();
+          }
+        }
+      }
+    }
+  });
+
+  async function processDroppedFile(file) {
+    const name = file.name;
+    const path = file.path || file.name;
+    const ext = name.split('.').pop().toLowerCase();
+    const imageExts = ['jpg', 'jpeg', 'png', 'bmp', 'webp', 'gif'];
+    const isImage = imageExts.includes(ext);
+
+    return new Promise((resolve) => {
+      const reader = new FileReader();
+      reader.onload = function(event) {
+        const content = event.target.result;
+        addAttachment({
+          name: name,
+          path: path,
+          content: content,
+          isImage: isImage
+        });
+        resolve();
+      };
+      reader.onerror = function() {
+        resolve();
+      };
+
+      if (isImage) {
+        reader.readAsDataURL(file);
+      } else {
+        reader.readAsText(file);
+      }
+    });
+  }
 
   vscode.postMessage({ type: 'getConnectionStatus' });
 
@@ -709,7 +995,7 @@ code { background: var(--surface2); padding: 1px 5px; border-radius: 3px; font-s
     }
   }
 
-  function addMessage(type, content, extra) {
+  function addMessage(type, content, extra, attachments) {
     const el = document.createElement('div');
     el.className = 'message ' + type;
 
@@ -721,6 +1007,37 @@ code { background: var(--surface2); padding: 1px 5px; border-radius: 3px; font-s
     else if (type === 'tool') label.classList.add('tool-label');
     label.textContent = labelMap[type] || type;
     el.appendChild(label);
+
+    if (attachments && attachments.length > 0) {
+      const attsDiv = document.createElement('div');
+      attsDiv.style.cssText = 'display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px;padding-bottom:6px;border-bottom:1px solid rgba(255,255,255,0.05);';
+      for (const att of attachments) {
+        const attEl = document.createElement('div');
+        attEl.style.cssText = 'display:flex;align-items:center;gap:6px;background:rgba(255,255,255,0.05);padding:2px 6px;border-radius:3px;font-size:10.5px;border:1px solid rgba(255,255,255,0.1);';
+        
+        if (att.isImage) {
+          const img = document.createElement('img');
+          img.src = att.content;
+          img.style.cssText = 'width:14px;height:14px;object-fit:cover;border-radius:1px;';
+          attEl.appendChild(img);
+        }
+        
+        const nameSpan = document.createElement('span');
+        nameSpan.textContent = att.name;
+        attEl.appendChild(nameSpan);
+        
+        if (att.isImage && att.ocrText) {
+          const ocrBadge = document.createElement('span');
+          ocrBadge.textContent = 'OCR';
+          ocrBadge.style.cssText = 'font-size:8px;background:var(--success);color:#000;padding:0 3px;border-radius:2px;font-weight:bold;margin-left:4px;';
+          ocrBadge.title = 'OCR Text:\\n' + att.ocrText;
+          attEl.appendChild(ocrBadge);
+        }
+        
+        attsDiv.appendChild(attEl);
+      }
+      el.appendChild(attsDiv);
+    }
 
     if (content) {
       const text = document.createElement('div');
@@ -846,6 +1163,10 @@ code { background: var(--surface2); padding: 1px 5px; border-radius: 3px; font-s
     vscode.postMessage({ type: 'setMode', mode: presetSelect.value });
   });
 
+  attachBtn.addEventListener('click', () => {
+    vscode.postMessage({ type: 'attachFile' });
+  });
+
   sendBtn.addEventListener('click', sendMessage);
   cancelBtn.addEventListener('click', () => {
     vscode.postMessage({ type: 'cancel' });
@@ -866,14 +1187,50 @@ code { background: var(--surface2); padding: 1px 5px; border-radius: 3px; font-s
     inputBox.style.height = Math.min(inputBox.scrollHeight, 120) + 'px';
   });
 
+  document.addEventListener('click', (e) => {
+    if (e.target && e.target.classList.contains('proceed-btn')) {
+      inputBox.value = 'proceed';
+      sendMessage();
+      e.target.disabled = true;
+      e.target.style.opacity = '0.5';
+      e.target.style.cursor = 'not-allowed';
+      e.target.textContent = 'Proceeding...';
+    }
+  });
+
+  function updateSendButtonState() {
+    const isProcessingOcr = attachedFiles.some(f => f.isImage && f.ocrStatus === 'processing');
+    if (isProcessingOcr) {
+      sendBtn.disabled = true;
+      sendBtn.textContent = 'OCR...';
+      sendBtn.style.opacity = '0.6';
+      sendBtn.style.cursor = 'not-allowed';
+    } else {
+      sendBtn.disabled = false;
+      sendBtn.textContent = 'Send';
+      sendBtn.style.opacity = '1.0';
+      sendBtn.style.cursor = 'pointer';
+    }
+  }
+
   function sendMessage() {
+    if (attachedFiles.some(f => f.isImage && f.ocrStatus === 'processing')) return;
     const text = inputBox.value.trim();
-    if (!text || streaming) return;
+    if (!text && attachedFiles.length === 0 || streaming) return;
     inputBox.value = '';
     inputBox.style.height = 'auto';
 
-    addMessage('user', text);
-    vscode.postMessage({ type: 'sendMessage', text, mode: presetSelect.value });
+    const currentAttachments = [...attachedFiles];
+    attachedFiles = [];
+    renderAttachments();
+    updateSendButtonState();
+
+    vscode.postMessage({
+      type: 'sendMessage',
+      text,
+      mode: presetSelect.value,
+      attachments: currentAttachments
+    });
 
     streaming = true;
     sendBtn.style.display = 'none';
@@ -881,6 +1238,97 @@ code { background: var(--surface2); padding: 1px 5px; border-radius: 3px; font-s
     assistantMsgEl = null;
     _rawText = '';
     addThinking();
+  }
+
+  function addAttachment(file) {
+    if (attachedFiles.some(f => f.path === file.path)) return;
+
+    const attachment = {
+      name: file.name,
+      path: file.path,
+      content: file.content,
+      isImage: file.isImage,
+      ocrText: null,
+      ocrStatus: file.isImage ? 'processing' : null
+    };
+
+    attachedFiles.push(attachment);
+    renderAttachments();
+    updateSendButtonState();
+
+    if (file.isImage) {
+      updateOcrStatus(file.path, 'processing', 'Extracting text...');
+      vscode.postMessage({
+        type: 'runOcr',
+        filePath: file.path,
+        base64: file.content
+      });
+    }
+  }
+
+  function removeAttachment(filePath) {
+    attachedFiles = attachedFiles.filter(f => f.path !== filePath);
+    renderAttachments();
+    updateSendButtonState();
+  }
+
+  function updateOcrStatus(filePath, status, text) {
+    const file = attachedFiles.find(f => f.path === filePath);
+    if (file) {
+      file.ocrStatus = status;
+      if (status === 'done') {
+        file.ocrText = text;
+      }
+      renderAttachments();
+      updateSendButtonState();
+    }
+  }
+
+  function renderAttachments() {
+    attachmentsContainer.innerHTML = '';
+    if (attachedFiles.length === 0) {
+      attachmentsContainer.style.display = 'none';
+      return;
+    }
+
+    attachmentsContainer.style.display = 'flex';
+    attachedFiles.forEach(file => {
+      const chip = document.createElement('div');
+      chip.className = 'attachment-chip';
+
+      if (file.isImage) {
+        const img = document.createElement('img');
+        img.src = file.content;
+        chip.appendChild(img);
+      }
+
+      const nameSpan = document.createElement('span');
+      nameSpan.className = 'name';
+      nameSpan.textContent = file.name;
+      chip.appendChild(nameSpan);
+
+      if (file.isImage) {
+        const statusSpan = document.createElement('span');
+        statusSpan.className = 'ocr-status ' + (file.ocrStatus || '');
+        if (file.ocrStatus === 'processing') {
+          statusSpan.textContent = 'OCR...';
+        } else if (file.ocrStatus === 'done') {
+          statusSpan.textContent = 'OCR Done';
+          statusSpan.title = 'OCR Extracted Text:\\n' + file.ocrText;
+        } else if (file.ocrStatus === 'error') {
+          statusSpan.textContent = 'OCR Failed';
+        }
+        chip.appendChild(statusSpan);
+      }
+
+      const removeBtn = document.createElement('span');
+      removeBtn.className = 'remove-btn';
+      removeBtn.innerHTML = '&times;';
+      removeBtn.onclick = () => removeAttachment(file.path);
+      chip.appendChild(removeBtn);
+
+      attachmentsContainer.appendChild(chip);
+    });
   }
 
   // renderMarkdown and escapeHtml are inserted from the module-level functions
@@ -905,13 +1353,21 @@ code { background: var(--surface2); padding: 1px 5px; border-radius: 3px; font-s
 
     switch (msg.type) {
       case 'userMessage':
-        addMessage('user', msg.text);
+        addMessage('user', msg.text, null, msg.attachments);
         streaming = true;
         sendBtn.style.display = 'none';
         cancelBtn.style.display = 'inline-block';
         assistantMsgEl = null;
         _rawText = '';
         addThinking();
+        break;
+
+      case 'ocrResult':
+        if (msg.error) {
+          updateOcrStatus(msg.filePath, 'error');
+        } else {
+          updateOcrStatus(msg.filePath, 'done', msg.text);
+        }
         break;
 
       case 'streamToken':
@@ -939,6 +1395,7 @@ code { background: var(--surface2); padding: 1px 5px; border-radius: 3px; font-s
 
       case 'toolCall':
         addToolProgress(msg.tool, msg.args, msg.callId);
+        assistantMsgEl = null;
         break;
 
       case 'toolResult':
@@ -1044,7 +1501,7 @@ code { background: var(--surface2); padding: 1px 5px; border-radius: 3px; font-s
         break;
 
       case 'fileAttached':
-        vscode.postMessage({ type: 'attachFile', ...msg });
+        addAttachment(msg);
         break;
     }
   });

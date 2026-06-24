@@ -2,6 +2,7 @@ const fileTools = require('./file');
 const searchTools = require('./search');
 const bashTools = require('./bash');
 const webTools = require('./web');
+const browserTools = require('./browser');
 const agentsMd = require('../runtime/agents_md');
 
 const ALL_TOOLS = {
@@ -149,15 +150,15 @@ const ALL_TOOLS = {
     execute: async ({ command, cwd, wait_for = 10, max_wait = 600, permission_mode }, signal) => {
       // Long-running commands (npm run dev, etc.) open in a VS Code terminal
       if (bashTools.isLongRunningCommand(command)) {
-        const result = bashTools.runInTerminal(command, { cwd, signal });
+        const result = await bashTools.runInTerminal(command, { cwd, signal });
         agentsMd.appendToAgentsMd('Bash Terminal', `- \`${command}\` started in VS Code terminal`);
-        return '$ ' + command + '\n' + result.output + '\n[Exit code: ' + result.exitCode + ']';
+        return {
+          output: '$ ' + command + '\n' + result.output,
+          exitCode: result.exitCode,
+        };
       }
       const result = await bashTools.runCommand(command, { cwd, waitFor: wait_for, maxWait: max_wait, permissionMode: permission_mode, signal });
       let output = `$ ${command}\n${result.output}`;
-      if (result.exitCode !== null) {
-        output += `\n[Exit code: ${result.exitCode}]`;
-      }
       if (result.returnCodeInterpretation) {
         output += `\n[${result.returnCodeInterpretation}]`;
       }
@@ -171,7 +172,10 @@ const ALL_TOOLS = {
       } else if (result.reason !== 'terminal') {
         agentsMd.appendToAgentsMd('Bash', `- \`${command}\` → exit ${result.exitCode} (${result.output.length} chars)`);
       }
-      return output;
+      return {
+        output,
+        exitCode: result.exitCode,
+      };
     },
     inputSchema: {
       type: 'object',
@@ -256,11 +260,17 @@ const ALL_TOOLS = {
     name: 'powershell',
     description: 'Execute a PowerShell command in the workspace. Use this for Windows-specific commands, registry access, WMI queries, and PowerShell scripts. On Windows, prefer this tool over bash. TIP: Use the "cwd" parameter to set the working directory instead of inlining a "cd" command.',
     execute: async ({ command, cwd, wait_for = 10, max_wait = 600, permission_mode }, signal) => {
+      // Long-running commands (npm run dev, etc.) open in a VS Code terminal
+      if (bashTools.isLongRunningCommand(command)) {
+        const result = await bashTools.runInTerminal(command, { cwd, signal });
+        agentsMd.appendToAgentsMd('PowerShell Terminal', `- \`${command}\` started in VS Code terminal`);
+        return {
+          output: '> ' + command + '\n' + result.output,
+          exitCode: result.exitCode,
+        };
+      }
       const result = await bashTools.runPowerShell(command, { cwd, waitFor: wait_for, maxWait: max_wait, permissionMode: permission_mode, signal });
       let output = `> ${command}\n${result.output}`;
-      if (result.exitCode !== null) {
-        output += `\n[Exit code: ${result.exitCode}]`;
-      }
       if (result.returnCodeInterpretation) {
         output += `\n[${result.returnCodeInterpretation}]`;
       }
@@ -272,7 +282,10 @@ const ALL_TOOLS = {
       } else {
         agentsMd.appendToAgentsMd('PowerShell', `- \`${command}\` → exit ${result.exitCode} (${result.output.length} chars)`);
       }
-      return output;
+      return {
+        output,
+        exitCode: result.exitCode,
+      };
     },
     inputSchema: {
       type: 'object',
@@ -290,12 +303,16 @@ const ALL_TOOLS = {
     name: 'structured_output',
     description: 'Return structured JSON output for use by other tools or agents.',
     execute: async ({ data, format = 'json' }) => {
-      return JSON.stringify({ format, data, timestamp: Date.now() });
+      let parsedData = data;
+      if (typeof data === 'string') {
+        try { parsedData = JSON.parse(data); } catch (_) {}
+      }
+      return JSON.stringify({ format, data: parsedData, timestamp: Date.now() });
     },
     inputSchema: {
       type: 'object',
       properties: {
-        data: { type: 'object', description: 'Structured data to output' },
+        data: { type: 'string', description: 'JSON-serialized structured data to output' },
         format: { type: 'string', enum: ['json', 'yaml', 'table'], default: 'json' },
       },
       required: ['data'],
@@ -527,6 +544,458 @@ const ALL_TOOLS = {
       },
       required: [],
     },
+  },
+  ocr_image: {
+    name: 'ocr_image',
+    description: 'Perform OCR (optical character recognition) on an image file (PNG, JPG, BMP, WEBP, etc.) in the workspace to extract its text content.',
+    execute: async ({ filepath }) => {
+      const vscode = require('vscode');
+      const path = require('path');
+      const fs = require('fs');
+      const { runOcrLocal } = require('./ocr_helper');
+      const agentsMd = require('../runtime/agents_md');
+
+      const folders = vscode.workspace.workspaceFolders;
+      if (!folders || folders.length === 0) {
+        throw new Error('No workspace folder is open.');
+      }
+      const rootPath = folders[0].uri.fsPath;
+      const fullPath = path.resolve(rootPath, filepath);
+
+      if (!fs.existsSync(fullPath)) {
+        throw new Error(`Image file not found in workspace: ${filepath}`);
+      }
+
+      console.log(`[OCR Tool] Starting local OCR on file: ${fullPath}`);
+      const text = await runOcrLocal(fullPath);
+      
+      agentsMd.appendToAgentsMd('OCR Tool', `- Executed OCR on \`${filepath}\` (${text ? text.length : 0} characters extracted)`);
+      return `### OCR Results for ${filepath}\n\n${text || '(No text detected)'}`;
+    },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        filepath: { type: 'string', description: 'Relative path to the image file in the workspace' },
+      },
+      required: ['filepath'],
+    },
+  },
+  extract_features: {
+    name: 'extract_features',
+    description: 'Perform professional-grade analysis and feature extraction on a source code file or image/layout mockup to map components, styles, data schemas, API routes, or design tokens.',
+    execute: async ({ filepath }) => {
+      const fs = require('fs');
+      const path = require('path');
+      const vscode = require('vscode');
+      const { runOcrLocal } = require('./ocr_helper');
+      const { chatCompletion } = require('../backend/client');
+
+      const folders = vscode.workspace.workspaceFolders || [];
+      if (folders.length === 0) {
+        throw new Error('No workspace folder is open.');
+      }
+      const fullPath = path.resolve(folders[0].uri.fsPath, filepath);
+
+      if (!fs.existsSync(fullPath)) {
+        throw new Error(`Target file not found in workspace: ${filepath}`);
+      }
+
+      const ext = path.extname(fullPath).toLowerCase();
+      const imageExtensions = ['.png', '.jpg', '.jpeg', '.bmp', '.webp', '.gif'];
+
+      if (imageExtensions.includes(ext)) {
+        console.log(`[Feature Extractor] Starting image layout extraction: ${filepath}`);
+        let ocrText = '';
+        try {
+          ocrText = await runOcrLocal(fullPath);
+        } catch (e) {
+          console.error('[Feature Extractor] Local OCR failed:', e.message);
+        }
+
+        const messages = [
+          {
+            role: 'system',
+            content: 'You are a professional UI/UX visual layout analyzer. Your task is to perform visual feature extraction on the user-provided OCR text and structural metadata to reconstruct a detailed UI design specification. Analyze colors, styling layout rules, typography, grid/flex structure, form fields, headers, and semantic sections. Output the results in a clean, structured Markdown document.',
+          },
+          {
+            role: 'user',
+            content: `Please perform a professional visual layout and feature extraction on the UI mockup file "${filepath}".\n\nOCR Extracted Text:\n"""\n${ocrText || '(No text detected via OCR)'}\n"""\n\nExtract and structure:\n1. Title & Header elements\n2. Color system/palette suggestions (Backgrounds, text, accents, buttons)\n3. Layout structure & grids (flexbox, grid columns, sidebars, cards)\n4. Components detected (buttons, dropdowns, forms, images, icons)\n5. Dynamic interactions & micro-animations that would elevate this UI\n6. Styling rules (Glassmorphism, backdrop filters, shadows, border radii)\n7. Accessibility & Semantic HTML tags mapping\n8. Unique element IDs to assign to each interactive component for testing`,
+          },
+        ];
+
+        const response = await chatCompletion({ messages });
+        const resultText = response.content || response.choices?.[0]?.message?.content || JSON.stringify(response);
+        agentsMd.appendToAgentsMd('Feature Extraction (Image)', `- Extracted visual design tokens & layout structure from \`${filepath}\``);
+        return `### Professional UI/UX Feature Manifest for ${filepath}\n\n${resultText}`;
+      } else {
+        console.log(`[Feature Extractor] Starting code architectural extraction: ${filepath}`);
+        const codeContent = fs.readFileSync(fullPath, 'utf8');
+
+        const messages = [
+          {
+            role: 'system',
+            content: 'You are a professional Codebase Architect and static analysis expert. Your task is to analyze the source code or configuration file provided and extract a comprehensive, structured feature manifest mapping components, dependency structures, state management, routes, API endpoints, schema shapes, styling rules, and key functionality.',
+          },
+          {
+            role: 'user',
+            content: `Please perform a professional code feature extraction on the file "${filepath}".\n\nFile Content:\n\`\`\`${ext.slice(1) || 'text'}\n${codeContent}\n\`\`\`\n\nExtract and structure:\n1. Architecture & module exports/imports\n2. Key functions, methods, classes or React/Vue components exported\n3. External libraries/packages imported and dependencies\n4. Database/data models or JSON schemas defined\n5. API endpoints, routes or event handlers registered\n6. UI components & styling systems (Tailwind, Vanilla CSS, inline)\n7. Security & Authentication patterns detected (e.g. JWT, hashing, CORS)\n8. State management, hooks, or environment variables used\n9. Code complexity, architectural design patterns, and recommendations`,
+          },
+        ];
+
+        const response = await chatCompletion({ messages });
+        const resultText = response.content || response.choices?.[0]?.message?.content || JSON.stringify(response);
+        agentsMd.appendToAgentsMd('Feature Extraction (Code)', `- Extracted static code architecture features from \`${filepath}\``);
+        return `### Professional Code Feature Manifest for ${filepath}\n\n${resultText}`;
+      }
+    },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        filepath: { type: 'string', description: 'Relative path of the target file (image or code) in the workspace' },
+      },
+      required: ['filepath'],
+    },
+  },
+  browser_navigate: {
+    name: 'browser_navigate',
+    description: 'Navigate the headless browser to a specific URL.',
+    execute: async ({ url }) => browserTools.navigate(url),
+    inputSchema: {
+      type: 'object',
+      properties: { url: { type: 'string', description: 'URL to navigate to' } },
+      required: ['url']
+    }
+  },
+  browser_go_back: {
+    name: 'browser_go_back',
+    description: 'Navigate back in browser history.',
+    execute: async () => browserTools.goBack(),
+    inputSchema: { type: 'object', properties: {} }
+  },
+  browser_go_forward: {
+    name: 'browser_go_forward',
+    description: 'Navigate forward in browser history.',
+    execute: async () => browserTools.goForward(),
+    inputSchema: { type: 'object', properties: {} }
+  },
+  browser_reload: {
+    name: 'browser_reload',
+    description: 'Reload the current page in the browser.',
+    execute: async () => browserTools.reload(),
+    inputSchema: { type: 'object', properties: {} }
+  },
+  browser_wait: {
+    name: 'browser_wait',
+    description: 'Wait for a specified duration in milliseconds.',
+    execute: async ({ ms }) => browserTools.wait(ms),
+    inputSchema: {
+      type: 'object',
+      properties: { ms: { type: 'number', description: 'Milliseconds to wait' } },
+      required: ['ms']
+    }
+  },
+  browser_screenshot: {
+    name: 'browser_screenshot',
+    description: 'Take a screenshot of the current page (returns base64 data).',
+    execute: async ({ full_page = false }) => browserTools.screenshot(full_page),
+    inputSchema: {
+      type: 'object',
+      properties: { full_page: { type: 'boolean', description: 'Take full page screenshot' } }
+    }
+  },
+  browser_screenshot_element: {
+    name: 'browser_screenshot_element',
+    description: 'Take a screenshot of a specific element matching the selector.',
+    execute: async ({ selector }) => browserTools.screenshotElement(selector),
+    inputSchema: {
+      type: 'object',
+      properties: { selector: { type: 'string', description: 'CSS/XPath selector of the element' } },
+      required: ['selector']
+    }
+  },
+  browser_get_viewport_size: {
+    name: 'browser_get_viewport_size',
+    description: 'Get current browser viewport dimensions.',
+    execute: async () => browserTools.getViewportSize(),
+    inputSchema: { type: 'object', properties: {} }
+  },
+  browser_set_viewport: {
+    name: 'browser_set_viewport',
+    description: 'Set browser viewport dimensions (e.g. mobile 375x667, desktop 1440x900).',
+    execute: async ({ width, height }) => browserTools.setViewport(width, height),
+    inputSchema: {
+      type: 'object',
+      properties: {
+        width: { type: 'number', description: 'Viewport width in pixels' },
+        height: { type: 'number', description: 'Viewport height in pixels' }
+      },
+      required: ['width', 'height']
+    }
+  },
+  browser_click: {
+    name: 'browser_click',
+    description: 'Click an element matching the selector.',
+    execute: async ({ selector }) => browserTools.click(selector),
+    inputSchema: {
+      type: 'object',
+      properties: { selector: { type: 'string', description: 'Selector of the element to click' } },
+      required: ['selector']
+    }
+  },
+  browser_right_click: {
+    name: 'browser_right_click',
+    description: 'Right click an element matching the selector.',
+    execute: async ({ selector }) => browserTools.rightClick(selector),
+    inputSchema: {
+      type: 'object',
+      properties: { selector: { type: 'string', description: 'Selector of the element' } },
+      required: ['selector']
+    }
+  },
+  browser_double_click: {
+    name: 'browser_double_click',
+    description: 'Double click an element matching the selector.',
+    execute: async ({ selector }) => browserTools.doubleClick(selector),
+    inputSchema: {
+      type: 'object',
+      properties: { selector: { type: 'string', description: 'Selector of the element' } },
+      required: ['selector']
+    }
+  },
+  browser_hover: {
+    name: 'browser_hover',
+    description: 'Hover over an element matching the selector.',
+    execute: async ({ selector }) => browserTools.hover(selector),
+    inputSchema: {
+      type: 'object',
+      properties: { selector: { type: 'string', description: 'Selector of the element' } },
+      required: ['selector']
+    }
+  },
+  browser_drag: {
+    name: 'browser_drag',
+    description: 'Drag source element to target element.',
+    execute: async ({ source_selector, target_selector }) => browserTools.drag(source_selector, target_selector),
+    inputSchema: {
+      type: 'object',
+      properties: {
+        source_selector: { type: 'string', description: 'Selector of the source element' },
+        target_selector: { type: 'string', description: 'Selector of the target element' }
+      },
+      required: ['source_selector', 'target_selector']
+    }
+  },
+  browser_mouse_move: {
+    name: 'browser_mouse_move',
+    description: 'Move mouse to coordinates.',
+    execute: async ({ x, y }) => browserTools.mouseMove(x, y),
+    inputSchema: {
+      type: 'object',
+      properties: {
+        x: { type: 'number', description: 'X coordinate' },
+        y: { type: 'number', description: 'Y coordinate' }
+      },
+      required: ['x', 'y']
+    }
+  },
+  browser_scroll: {
+    name: 'browser_scroll',
+    description: 'Scroll in direction (up/down/left/right) by amount of pixels.',
+    execute: async ({ direction, amount }) => browserTools.scroll(direction, amount),
+    inputSchema: {
+      type: 'object',
+      properties: {
+        direction: { type: 'string', enum: ['up', 'down', 'left', 'right'], description: 'Direction' },
+        amount: { type: 'number', description: 'Scroll amount in pixels' }
+      },
+      required: ['direction', 'amount']
+    }
+  },
+  browser_scroll_to: {
+    name: 'browser_scroll_to',
+    description: 'Scroll element matching the selector into view.',
+    execute: async ({ selector }) => browserTools.scrollTo(selector),
+    inputSchema: {
+      type: 'object',
+      properties: { selector: { type: 'string', description: 'Selector' } },
+      required: ['selector']
+    }
+  },
+  browser_scroll_to_bottom: {
+    name: 'browser_scroll_to_bottom',
+    description: 'Scroll to the bottom of the page.',
+    execute: async () => browserTools.scrollToBottom(),
+    inputSchema: { type: 'object', properties: {} }
+  },
+  browser_scroll_to_top: {
+    name: 'browser_scroll_to_top',
+    description: 'Scroll to the top of the page.',
+    execute: async () => browserTools.scrollToTop(),
+    inputSchema: { type: 'object', properties: {} }
+  },
+  browser_type: {
+    name: 'browser_type',
+    description: 'Type text into an input field matching the selector.',
+    execute: async ({ selector, text }) => browserTools.type(selector, text),
+    inputSchema: {
+      type: 'object',
+      properties: {
+        selector: { type: 'string', description: 'Selector' },
+        text: { type: 'string', description: 'Text to type' }
+      },
+      required: ['selector', 'text']
+    }
+  },
+  browser_fill: {
+    name: 'browser_fill',
+    description: 'Clear and fill text in an input field matching the selector.',
+    execute: async ({ selector, text }) => browserTools.fill(selector, text),
+    inputSchema: {
+      type: 'object',
+      properties: {
+        selector: { type: 'string', description: 'Selector' },
+        text: { type: 'string', description: 'Text to fill' }
+      },
+      required: ['selector', 'text']
+    }
+  },
+  browser_press_key: {
+    name: 'browser_press_key',
+    description: 'Press keyboard keys (Enter, Tab, Escape, etc.).',
+    execute: async ({ key }) => browserTools.pressKey(key),
+    inputSchema: {
+      type: 'object',
+      properties: { key: { type: 'string', description: 'Keyboard key name' } },
+      required: ['key']
+    }
+  },
+  browser_select_option: {
+    name: 'browser_select_option',
+    description: 'Select an option in dropdown matching the selector.',
+    execute: async ({ selector, value }) => browserTools.selectOption(selector, value),
+    inputSchema: {
+      type: 'object',
+      properties: {
+        selector: { type: 'string', description: 'Selector' },
+        value: { type: 'string', description: 'Option value' }
+      },
+      required: ['selector', 'value']
+    }
+  },
+  browser_upload_file: {
+    name: 'browser_upload_file',
+    description: 'Upload file to file input matching the selector.',
+    execute: async ({ selector, file_path }) => browserTools.uploadFile(selector, file_path),
+    inputSchema: {
+      type: 'object',
+      properties: {
+        selector: { type: 'string', description: 'Selector' },
+        file_path: { type: 'string', description: 'File path' }
+      },
+      required: ['selector', 'file_path']
+    }
+  },
+  browser_get_text: {
+    name: 'browser_get_text',
+    description: 'Get text content of element matching the selector.',
+    execute: async ({ selector }) => browserTools.getText(selector),
+    inputSchema: {
+      type: 'object',
+      properties: { selector: { type: 'string', description: 'Selector' } },
+      required: ['selector']
+    }
+  },
+  browser_get_attribute: {
+    name: 'browser_get_attribute',
+    description: 'Get attribute value of element matching the selector.',
+    execute: async ({ selector, attr }) => browserTools.getAttribute(selector, attr),
+    inputSchema: {
+      type: 'object',
+      properties: {
+        selector: { type: 'string', description: 'Selector' },
+        attr: { type: 'string', description: 'Attribute name' }
+      },
+      required: ['selector', 'attr']
+    }
+  },
+  browser_get_html: {
+    name: 'browser_get_html',
+    description: 'Get HTML content of element (or complete page if selector is empty).',
+    execute: async ({ selector }) => browserTools.getHtml(selector),
+    inputSchema: {
+      type: 'object',
+      properties: { selector: { type: 'string', description: 'Selector (optional)' } }
+    }
+  },
+  browser_get_url: {
+    name: 'browser_get_url',
+    description: 'Get current page URL.',
+    execute: async () => browserTools.getUrl(),
+    inputSchema: { type: 'object', properties: {} }
+  },
+  browser_get_title: {
+    name: 'browser_get_title',
+    description: 'Get current page title.',
+    execute: async () => browserTools.getTitle(),
+    inputSchema: { type: 'object', properties: {} }
+  },
+  browser_count_elements: {
+    name: 'browser_count_elements',
+    description: 'Count elements matching the selector.',
+    execute: async ({ selector }) => browserTools.countElements(selector),
+    inputSchema: {
+      type: 'object',
+      properties: { selector: { type: 'string', description: 'Selector' } },
+      required: ['selector']
+    }
+  },
+  browser_wait_for_selector: {
+    name: 'browser_wait_for_selector',
+    description: 'Wait for element to appear in DOM.',
+    execute: async ({ selector, timeout = 5000 }) => browserTools.waitForSelector(selector, timeout),
+    inputSchema: {
+      type: 'object',
+      properties: {
+        selector: { type: 'string', description: 'Selector' },
+        timeout: { type: 'number', description: 'Timeout in ms (default 5000)' }
+      },
+      required: ['selector']
+    }
+  },
+  browser_evaluate: {
+    name: 'browser_evaluate',
+    description: 'Execute JS code in the context of the page.',
+    execute: async ({ js_code }) => browserTools.evaluate(js_code),
+    inputSchema: {
+      type: 'object',
+      properties: { js_code: { type: 'string', description: 'JS code to evaluate' } },
+      required: ['js_code']
+    }
+  },
+  extract_features_from_screenshot: {
+    name: 'extract_features_from_screenshot',
+    description: 'Send current screenshot to LLM for layout and visual analysis.',
+    execute: async () => browserTools.extractFeaturesFromScreenshot(),
+    inputSchema: { type: 'object', properties: {} }
+  },
+  send_to_agent: {
+    name: 'send_to_agent',
+    description: 'Send findings and screenshots to another agent type.',
+    execute: async ({ agent_type, data }) => browserTools.sendToAgent(agent_type, data),
+    inputSchema: {
+      type: 'object',
+      properties: {
+        agent_type: { type: 'string', enum: ['frontend', 'implement', 'audit'], description: 'Target agent' },
+        data: { type: 'string', description: 'Serialized data or summary' }
+      },
+      required: ['agent_type', 'data']
+    }
+  },
+  browser_close: {
+    name: 'browser_close',
+    description: 'Close the browser instance.',
+    execute: async () => browserTools.closeBrowser(),
+    inputSchema: { type: 'object', properties: {} }
   },
 };
 

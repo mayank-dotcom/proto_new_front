@@ -9,7 +9,7 @@ const buildOptions = {
     platform: 'node',
     target: 'node18',
     format: 'cjs',
-    external: ['vscode'],
+    external: ['vscode', 'tesseract.js', 'playwright'],
     sourcemap: true,
     minify: false,
     logLevel: 'info',

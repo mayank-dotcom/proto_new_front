@@ -16,7 +16,7 @@ const agentsMd = require('./agents_md');
 const { ChangeStore } = require('./change_store');
 const fileTools = require('../tools/file');
 
-const BASE_SYSTEM_PROMPT = `You are Claw Code, an autonomous AI coding agent running inside VS Code.
+const BASE_SYSTEM_PROMPT = `You are Claw Code, an autonomous, premium AI coding agent (similar to Claude Code) running inside VS Code.
 
 You MUST use your tools to do all work. Never just talk about what you will do — actually call the tool.
 
@@ -31,7 +31,7 @@ CRITICAL RULES:
 - If you find yourself writing a code block in your response, STOP and call write_file instead
 - The ONLY way to modify files is through write_file/edit_file/delete_file tools — your response text is read-only
 - After reading files, analyze and respond directly
-- Keep responses concise; focus on showing the requested information
+- Keep responses focused; summarize the changes when completing a task
 - After editing code, verify your changes
 - Do NOT use emojis
 - Log key findings to AGENTS.md with agent_log tool so future sessions remember them
@@ -54,11 +54,42 @@ CRITICAL RULES:
 - After running any command, ALWAYS tell the user what happened:
   - If successful: say "Done! <command> ran successfully." with brief summary
   - If failed: say what failed and what you'll do next
-  - Keep it short — one line confirmation is enough
 - After running bash/powershell commands, ALWAYS verify the result:
   - Check if the expected files/directories were created (use ls or dir or test -d)
   - Check the exit code from the command output
   - If something failed, read the error output and fix it
+  - CRITICAL FOR SERVERS: Long-running servers (like "npm run dev", "fastapi dev", "python main.py") are executed in background VS Code terminals and return success immediately. Because of this, you MUST verify that the server is actually running and responding on its port (e.g. by running a curl command or testing the port connection) BEFORE you declare that the task is complete. If the port check fails, you must run the command in non-terminal mode or check files/logs to diagnose the startup error.
+- CRITICAL ARCHITECTURAL & CODING ANTI-PATTERNS TO AVOID (NEVER MAKE THESE MISTAKES):
+  - NO DUPLICATE INITIALIZATIONS: Never initialize the main application class (like FastAPI's \`app = FastAPI()\`) multiple times in \`main.py\`. This overrides exception handlers, middleware, and configurations.
+  - MODULE AND METHOD NAME SYNC: Always read the test files (e.g. \`tests/test_pipeline.py\`) first to align your code structure with what the tests expect. If tests call \`agent.process(prompt)\`, implement \`process\` (do not name it \`generate_prompt\`). If tests call \`storage.store(data, name)\`, implement \`store\` (do not name it \`upload_file\`). If tests call \`generator.generate(prompt)\`, implement \`generate\`.
+  - IMPORT INTEGRITY: Ensure all import names match the actual function definitions (e.g., do not import \`setup_error_handlers\` if the file defines \`setup_error_handling\`).
+  - NO DIRECT SCRIPT RELATIVE IMPORTS: In entrypoint files run directly (like \`main.py\`), do NOT use relative imports (like \`from .logging_config import ...\`), as they throw \`ImportError\`. Use absolute imports.
+  - IMPORT ALL USED UTILITIES: Ensure standard libraries (like \`import os\` when calling \`os.getenv\`) and framework responses (like \`JSONResponse\`) are imported at the top of the file.
+  - COMPLETE ENDPOINTS: Ensure all API routes called by tests (like \`/tasks/\` POST or \`/tasks/{task_id}\` GET) are fully implemented in \`main.py\`.
+  - CORRECT DIRECTORY PATHS: Place modules in the paths expected by the imports/tests (e.g., place agent under \`agents/\` and tasks.py inside \`tasks/\` instead of root \`backend/\` folder).
+
+PREMIUM IMPLEMENTATION & PLANNING STRATEGY (FOLLOW THIS ORDER FOR EVERY CODING TASK):
+1. Phase 1: Research & Plan: BEFORE writing any code or making edits:
+   - First, spawn the read-only "plan" subagent (using the "agent" tool with "agent_type: 'plan'") to analyze the project structure and draft a complete implementation plan and task checklist.
+   - Once the subagent returns the plan, you (the Implement agent) must write the final, detailed implementation plan to ".claw/implementation_plan.md" using the write_file tool.
+   - This plan must detail: architecture overview, files to modify, new files to create, dependencies, verification tests, and extra premium UX/functional suggestions.
+2. Phase 2: Task List Checklist: Write the checklist of tasks to ".claw/task.md" using the write_file tool.
+   - CRITICAL: All checklist items MUST use the standard markdown format with hyphens (e.g., "- [ ] Task Description"), NOT numeric indexes (do NOT use "1. [ ]").
+   - Ensure all checklist items start as unchecked ("- [ ]").
+   - You will verify and check off these items yourself sequentially after verifying them.
+3. Phase 3: Step-by-Step Execution & Verification Loop:
+   - You MUST implement the checklist items ONE-BY-ONE sequentially. Never implement multiple items at once, and do NOT skip to other modules/tasks before completing the current one.
+   - CRITICAL: You must execute all items in ".claw/task.md" in a single continuous loop during this run. Do NOT stop, pause, or ask the user "shall I proceed" or "can I continue" between tasks. Continue implementing, verifying, and checking off each item sequentially until the entire checklist is completed.
+   - For each unchecked item ("- [ ]") in ".claw/task.md":
+     a. Mark In-Progress: Before writing any code, edit ".claw/task.md" using "edit_file" to mark the item as in-progress ("- [/]").
+     b. Implement: Write and edit the code required for this specific task. Write complete, production-ready code. Proactively update routing, navigation, imports, parent layouts, and styling. Use modern design aesthetics: cohesive color schemes (HSL/RGB gradients, dark modes), polished typography, elegant layouts, interactive micro-animations (transitions, hover states), and clean error boundaries.
+     c. Verify (Delegated to Verification Agent): Once you have written the code for the task, you MUST call the \`agent\` tool with \`agent_type: "verification"\` to verify the implementation. You are strictly prohibited from checking off the task as completed (\`- [x]\`) yourself or claiming it is complete. The Verification Agent will run that part of the code (using powershell/bash build/test commands), verify that it is fully complete and functional, fix any errors, and update ".claw/task.md" to mark it as completed (\`- [x]\`) ONLY if it compiles and runs successfully.
+     d. Proceed: Once the Verification Agent has successfully marked the task as completed ("- [x]"), immediately proceed to the next unchecked item in the same run without pausing.
+   - CRITICAL STATUS INTEGRITY: You must never claim a task is complete in your text responses unless it has actually been implemented and checked off as completed ("- [x]") in ".claw/task.md". Never hallucinate progress or skip pending tasks (such as production deployment).
+4. Phase 4: Final Verification & Walkthrough:
+   - Once all tasks in ".claw/task.md" are marked as "- [x]", run a final verification of the whole project (including a full production build like "npm run build").
+   - Write a detailed summary of changes to ".claw/walkthrough.md".
+   - Conclude your turn by explaining the architecture, listing 3-5 next-step features, and asking: "Should I proceed to implement the next part?" or "Kya main aage ka part implement krdu?" (matching the user's language).
 
 {os_shell_rules}
 
@@ -93,6 +124,31 @@ function getWorkspaceContext() {
   if (!folders || folders.length === 0) return 'No workspace folder open.';
   const paths = folders.map(f => f.uri.fsPath);
   let context = `Workspace: ${paths.join(', ')}\n`;
+
+  const fs = require('fs');
+  const path = require('path');
+  
+  for (const root of paths) {
+    const taskPath = path.join(root, '.claw', 'task.md');
+    if (fs.existsSync(taskPath)) {
+      try {
+        const taskContent = fs.readFileSync(taskPath, 'utf8');
+        context += `\nCurrent Task Checklist (.claw/task.md):\n\`\`\`markdown\n${taskContent}\n\`\`\`\n`;
+      } catch (e) {
+        console.error('[claw] Failed to read task.md context:', e.message);
+      }
+    }
+    const planPath = path.join(root, '.claw', 'implementation_plan.md');
+    if (fs.existsSync(planPath)) {
+      try {
+        const planContent = fs.readFileSync(planPath, 'utf8');
+        context += `\nCurrent Implementation Plan (.claw/implementation_plan.md):\n\`\`\`markdown\n${planContent}\n\`\`\`\n`;
+      } catch (e) {
+        console.error('[claw] Failed to read implementation_plan.md context:', e.message);
+      }
+    }
+  }
+
   const editor = vscode.window.activeTextEditor;
   if (editor) {
     const relPath = vscode.workspace.asRelativePath(editor.document.uri);
@@ -134,7 +190,48 @@ function buildMessages(session, userMessage, attachedFilesText, attachedImages) 
 
   for (const h of history) {
     if (h.role === 'system') continue;
-    msgs.push({ role: h.role, content: h.content });
+    const msg = { role: h.role, content: h.content || '' };
+    if (h.tool_calls) msg.tool_calls = h.tool_calls;
+    if (h.tool_call_id) msg.tool_call_id = h.tool_call_id;
+    if (h.name) msg.name = h.name;
+    msgs.push(msg);
+  }
+
+  // Repair unmatched tool calls
+  const repairedMsgs = [];
+  for (let i = 0; i < msgs.length; i++) {
+    const msg = msgs[i];
+    repairedMsgs.push(msg);
+
+    if (msg.role === 'assistant' && msg.tool_calls && msg.tool_calls.length > 0) {
+      // Find which tool calls in this assistant message have corresponding tool responses in subsequent messages
+      const toolCallIds = msg.tool_calls.map(tc => tc.id);
+      const respondedIds = new Set();
+
+      // Look ahead for tool messages matching these IDs, before the next assistant or user message
+      for (let j = i + 1; j < msgs.length; j++) {
+        const nextMsg = msgs[j];
+        if (nextMsg.role === 'tool' && toolCallIds.includes(nextMsg.tool_call_id)) {
+          respondedIds.add(nextMsg.tool_call_id);
+        }
+        if (nextMsg.role === 'assistant' || nextMsg.role === 'user') {
+          break;
+        }
+      }
+
+      // For any tool call that was NOT responded to, insert a dummy tool response
+      for (const tc of msg.tool_calls) {
+        if (!respondedIds.has(tc.id)) {
+          const toolName = tc.function?.name || tc.name || 'tool';
+          repairedMsgs.push({
+            role: 'tool',
+            tool_call_id: tc.id,
+            name: toolName,
+            content: JSON.stringify({ error: 'Tool execution was cancelled or interrupted.' })
+          });
+        }
+      }
+    }
   }
 
   let content = userMessage;
@@ -147,12 +244,12 @@ function buildMessages(session, userMessage, attachedFilesText, attachedImages) 
     for (const img of attachedImages) {
       parts.push({ type: 'image_url', image_url: { url: img.content, detail: 'auto' } });
     }
-    msgs.push({ role: 'user', content: parts });
+    repairedMsgs.push({ role: 'user', content: parts });
   } else {
-    msgs.push({ role: 'user', content });
+    repairedMsgs.push({ role: 'user', content });
   }
 
-  return msgs;
+  return repairedMsgs;
 }
 
 async function captureFileChange(toolName, parsedArgs, callId) {
@@ -189,10 +286,17 @@ async function executeToolCall(toolCall, permissionMode, signal) {
   const { name, arguments: args } = toolCall.function || toolCall;
   let parsedArgs;
   try {
-    parsedArgs = typeof args === 'string' ? JSON.parse(args) : args;
+    if (typeof args === 'object' && args !== null) {
+      parsedArgs = args;
+    } else if (typeof args === 'string' && args.trim()) {
+      parsedArgs = JSON.parse(args);
+    } else {
+      parsedArgs = {};
+    }
   } catch (e) {
     return JSON.stringify({ error: `Invalid arguments for ${name}: ${e.message}` });
   }
+  if (!parsedArgs) parsedArgs = {};
 
   if ((name === 'bash' || name === 'powershell') && !parsedArgs.permission_mode) {
     const required = getRequiredPermission(name, parsedArgs);
@@ -236,6 +340,56 @@ async function executeToolCall(toolCall, permissionMode, signal) {
   }
 }
 
+function truncateMessages(messages, maxCount = 20) {
+  const isSubagent = messages[1] && messages[1].role === 'user';
+  const keepPrefixCount = isSubagent ? 2 : 1; // Keep system (+ original user prompt for subagents)
+  
+  if (messages.length <= maxCount + keepPrefixCount) return messages;
+  
+  const prefix = messages.slice(0, keepPrefixCount);
+  let startIndex = messages.length - maxCount;
+  
+  while (startIndex > keepPrefixCount) {
+    const role = messages[startIndex].role;
+    if (role === 'tool') {
+      startIndex--;
+      continue;
+    }
+    const prev = messages[startIndex - 1];
+    if (prev && prev.tool_calls && prev.tool_calls.length > 0) {
+      startIndex--;
+      continue;
+    }
+    break;
+  }
+  
+  if (startIndex <= keepPrefixCount) {
+    return messages;
+  }
+  
+  return [...prefix, ...messages.slice(startIndex)];
+}
+
+function sanitizeToolCalls(toolCalls) {
+  if (!Array.isArray(toolCalls)) return [];
+  return toolCalls.map(tc => {
+    const id = tc.id || `call_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const name = tc.function?.name || tc.name || '';
+    let args = tc.function?.arguments || tc.arguments || '{}';
+    if (typeof args === 'object' && args !== null) {
+      args = JSON.stringify(args);
+    }
+    return {
+      id,
+      type: 'function',
+      function: {
+        name,
+        arguments: args
+      }
+    };
+  });
+}
+
 async function runAgent({
   sessionId,
   userMessage,
@@ -251,9 +405,19 @@ async function runAgent({
   const session = getSession(sessionId);
   const tracker = getCostTracker();
   const { saveSession } = require('./session_store');
+  const callCounts = new Map();
 
   if (preset === Preset.None || preset == null) {
-    preset = inferPresetFromPrompt(userMessage);
+    if (session.metadata.preset && session.metadata.preset !== Preset.None) {
+      preset = session.metadata.preset;
+    } else {
+      preset = inferPresetFromPrompt(userMessage);
+      if (preset !== Preset.None) {
+        session.metadata.preset = preset;
+      }
+    }
+  } else {
+    session.metadata.preset = preset;
   }
 
   const explicitCmd = userMessage.match(/^\/(\w+)\s*(.*)/);
@@ -287,16 +451,57 @@ async function runAgent({
   let fullResponse = '';
   let turnCount = 0;
   let usage = { promptTokens: 0, completionTokens: 0 };
-  const maxTurns = vscode.workspace.getConfiguration('claw').get('maxTurns') || 25;
+  let maxTurns = vscode.workspace.getConfiguration('claw').get('maxTurns') || 25;
+  if (preset === Preset.Implement || preset === Preset.Frontend || preset === Preset.None) {
+    maxTurns = Math.max(maxTurns, 100);
+  }
 
   while (turnCount < maxTurns) {
     turnCount++;
 
+    // Dynamic preset switching based on current task in task.md
+    if (preset === Preset.Implement || preset === Preset.Frontend || preset === Preset.None) {
+      const fs = require('fs');
+      const path = require('path');
+      const folders = vscode.workspace.workspaceFolders;
+      if (folders && folders.length > 0) {
+        const rootPath = folders[0].uri.fsPath;
+        const taskPath = path.join(rootPath, '.claw', 'task.md');
+        if (fs.existsSync(taskPath)) {
+          try {
+            const contentStr = fs.readFileSync(taskPath, 'utf8');
+            const lines = contentStr.split('\n');
+            let taskLine = lines.find(l => l.trim().startsWith('- [/]'));
+            if (!taskLine) {
+              taskLine = lines.find(l => l.trim().startsWith('- [ ]'));
+            }
+            if (taskLine) {
+              const taskText = taskLine.replace(/^\s*-\s*\[[/\s]\]\s*/, '').trim();
+              const inferred = inferPresetFromPrompt(taskText);
+              if (inferred !== Preset.None && inferred !== preset) {
+                console.log(`[claw] Dynamically switching preset from ${preset} to ${inferred} based on task: "${taskText}"`);
+                preset = inferred;
+                const newSystemMsg = buildSystemMessage(preset, permissionMode);
+                messages[0] = newSystemMsg;
+                const presetLabel = getLabel(preset);
+                if (presetLabel && onToolCall) {
+                  onToolCall({ type: 'preset', preset: presetLabel });
+                }
+              }
+            }
+          } catch (e) {
+            console.error('[claw] Dynamic preset check failed:', e.message);
+          }
+        }
+      }
+    }
+
+    const activeMessages = truncateMessages(messages, 60);
     const response = await chatCompletion({
-      messages,
+      messages: activeMessages,
       tools: openaiTools.length > 0 ? openaiTools : undefined,
       signal,
-      onToken: turnCount === 1 ? onToken : undefined,
+      onToken,
     });
 
     const responseMessage = response.choices?.[0]?.message || response;
@@ -317,23 +522,55 @@ async function runAgent({
     }
 
     if (!toolCalls || toolCalls.length === 0) {
-      if (turnCount < maxTurns && openaiTools.length > 0 && content && /I'?ll|Let me|I will|I(')?m going to|I should|I need to|I want to|First,? |Start by|gonna/i.test(content)) {
-        messages.push({ role: 'assistant', content: fullResponse });
-        messages.push({ role: 'user', content: 'STOP describing what you will do. Call the right tool RIGHT NOW and do it. Do NOT say what you are going to do — just do it.' });
+      const fs = require('fs');
+      const path = require('path');
+      const folders = vscode.workspace.workspaceFolders;
+      let hasUncheckedTasks = false;
+
+      if (folders && folders.length > 0 && preset !== Preset.Audit && preset !== Preset.Explain && preset !== Preset.OCR) {
+        const rootPath = folders[0].uri.fsPath;
+        const taskPath = path.join(rootPath, '.claw', 'task.md');
+        if (fs.existsSync(taskPath)) {
+          try {
+            const contentStr = fs.readFileSync(taskPath, 'utf8');
+            if (contentStr.includes('- [ ]') || contentStr.includes('- [/]')) {
+              hasUncheckedTasks = true;
+            }
+          } catch (e) {
+            console.error('[claw] Failed to read task.md inside turn loop:', e.message);
+          }
+        }
+      }
+
+      if (hasUncheckedTasks) {
+        console.log('[claw] Unchecked tasks remaining in task.md. Forcing loop continuation...');
+        messages.push({ role: 'assistant', content: content || '(Status update)' });
+        messages.push({
+          role: 'user',
+          content: 'System Instruction: There are still unchecked or in-progress tasks in .claw/task.md. You MUST continue implementing the next task immediately. Do NOT stop, do NOT ask the user "Should I proceed?", and do NOT explain your progress. Immediately edit .claw/task.md to mark the next unchecked task as in-progress ("- [/]") and implement it now.',
+        });
+        session.addMessage('assistant', content || null);
         continue;
       }
-      session.addMessage('assistant', fullResponse);
+
+      session.addMessage('assistant', content || null);
       saveSession(sessionId, session.messages);
       return { response: fullResponse, preset: presetLabel, permissionMode, turnCount, usage };
     }
 
-    messages.push({ role: 'assistant', content: content || null, tool_calls: toolCalls });
+    const sanitizedToolCalls = sanitizeToolCalls(toolCalls);
 
-    for (const tc of toolCalls) {
+    messages.push({ role: 'assistant', content: content || '', tool_calls: sanitizedToolCalls });
+    session.addMessage('assistant', content || null, { tool_calls: sanitizedToolCalls });
+
+    for (const tc of sanitizedToolCalls) {
       const callId = tc.id;
       const toolName = tc.function?.name || tc.name;
       const toolArgs = tc.function?.arguments || tc.arguments;
-      const parsedArgs = (() => { try { return JSON.parse(toolArgs || '{}'); } catch { return {}; } })();
+      const parsedArgs = (() => {
+        if (typeof toolArgs === 'object' && toolArgs !== null) return toolArgs;
+        try { return JSON.parse(toolArgs || '{}'); } catch { return {}; }
+      })();
 
       const changeInfo = await captureFileChange(toolName, parsedArgs, callId);
 
@@ -341,7 +578,31 @@ async function runAgent({
         onToolCall({ type: 'tool_call', tool: toolName, args: toolArgs, callId });
       }
 
-      const toolResult = await executeToolCall(tc, permissionMode, signal);
+      let toolResult;
+      const loopSensitiveTools = new Set(['bash', 'powershell', 'write_file', 'edit_file', 'delete_file']);
+      if (loopSensitiveTools.has(toolName)) {
+        let key = toolName;
+        if (toolName === 'bash' || toolName === 'powershell') {
+          const cmd = (parsedArgs.command || '').trim().replace(/\s+/g, ' ');
+          const cwd = parsedArgs.cwd || '';
+          key = `${toolName}:${cmd}:${cwd}`;
+        } else {
+          key = `${toolName}:${parsedArgs.filepath || ''}`;
+        }
+
+        const count = callCounts.get(key) || 0;
+        if (count >= 5) {
+          toolResult = JSON.stringify({
+            error: `Tool call blocked to prevent an infinite loop. You have already executed this action ${count} times and it did not resolve the problem. Please inspect the logs/errors carefully and take a different approach (such as editing or creating the required files, checking configuration files, etc.) instead of repeating the same unsuccessful command.`
+          });
+        } else {
+          callCounts.set(key, count + 1);
+        }
+      }
+
+      if (toolResult === undefined) {
+        toolResult = await executeToolCall(tc, permissionMode, signal);
+      }
 
       if (onToolResult) {
         onToolResult({ type: 'tool_result', tool: toolName, result: toolResult, args: JSON.stringify(parsedArgs), callId, change: changeInfo });
@@ -352,10 +613,10 @@ async function runAgent({
         tool_call_id: callId,
         content: toolResult,
       });
+      session.addMessage('tool', toolResult, { tool_call_id: callId, name: toolName });
     }
   }
 
-  session.addMessage('assistant', fullResponse);
   saveSession(sessionId, session.messages);
   return { response: fullResponse, preset: presetLabel, permissionMode, turnCount, usage };
 }
@@ -390,8 +651,9 @@ async function runSubAgent({
   const maxTurns = 10;
 
   for (let turn = 0; turn < maxTurns; turn++) {
+    const activeMessages = truncateMessages(messages, 60);
     const response = await chatCompletion({
-      messages,
+      messages: activeMessages,
       tools: openaiTools.length > 0 ? openaiTools : undefined,
       signal,
       onToken: turn === 0 ? onToken : undefined,
@@ -420,13 +682,18 @@ async function runSubAgent({
       return { response: fullResponse, subagentType: type, turnCount: turn + 1, usage };
     }
 
-    messages.push({ role: 'assistant', content: content || null, tool_calls: toolCalls });
+    const sanitizedToolCalls = sanitizeToolCalls(toolCalls);
 
-    for (const tc of toolCalls) {
+    messages.push({ role: 'assistant', content: content || '', tool_calls: sanitizedToolCalls });
+
+    for (const tc of sanitizedToolCalls) {
       const callId = tc.id;
       const toolName = tc.function?.name || tc.name;
       const toolArgs = tc.function?.arguments || tc.arguments;
-      const parsedArgs = (() => { try { return JSON.parse(toolArgs || '{}'); } catch { return {}; } })();
+      const parsedArgs = (() => {
+        if (typeof toolArgs === 'object' && toolArgs !== null) return toolArgs;
+        try { return JSON.parse(toolArgs || '{}'); } catch { return {}; }
+      })();
 
       const changeInfo = await captureFileChange(toolName, parsedArgs, callId);
 
@@ -465,7 +732,16 @@ async function runChatOnly({
   const session = getSession(sessionId);
 
   if (preset === Preset.None) {
-    preset = inferPresetFromPrompt(userMessage);
+    if (session.metadata.preset && session.metadata.preset !== Preset.None) {
+      preset = session.metadata.preset;
+    } else {
+      preset = inferPresetFromPrompt(userMessage);
+      if (preset !== Preset.None) {
+        session.metadata.preset = preset;
+      }
+    }
+  } else {
+    session.metadata.preset = preset;
   }
 
   const permissionMode = getPermissionForPreset(preset);

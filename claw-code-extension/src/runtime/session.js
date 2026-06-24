@@ -9,8 +9,8 @@ class Session {
     this.metadata = {};
   }
 
-  addMessage(role, content) {
-    this.messages.push({ role, content, timestamp: Date.now() });
+  addMessage(role, content, extra = {}) {
+    this.messages.push({ role, content, ...extra, timestamp: Date.now() });
     this.updatedAt = Date.now();
   }
 

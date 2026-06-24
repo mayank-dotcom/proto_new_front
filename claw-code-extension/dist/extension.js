@@ -38,7 +38,7 @@ var require_client = __commonJS({
       }
       return key;
     }
-    function makeRequest(urlStr, method, headers, body) {
+    function makeRequest(urlStr, method, headers, body, timeoutMs = 3e4) {
       return new Promise((resolve, reject) => {
         try {
           const parsedUrl = new URL(urlStr);
@@ -51,12 +51,17 @@ var require_client = __commonJS({
             headers
           };
           if (body) options.headers["Content-Length"] = Buffer.byteLength(typeof body === "string" ? body : JSON.stringify(body));
+          let timer = setTimeout(() => {
+            req.destroy();
+            reject(new Error("Request timeout"));
+          }, timeoutMs);
           const req = client.request(options, (res) => {
             let data = "";
             res.on("data", (chunk) => {
               data += chunk;
             });
             res.on("end", () => {
+              clearTimeout(timer);
               if (res.statusCode >= 200 && res.statusCode < 300) {
                 try {
                   resolve(JSON.parse(data));
@@ -72,13 +77,15 @@ var require_client = __commonJS({
                 }
               }
             });
-            res.on("error", reject);
+            res.on("error", (e) => {
+              clearTimeout(timer);
+              reject(e);
+            });
           });
-          req.setTimeout(3e5, () => {
-            req.destroy();
-            reject(new Error("Request timeout"));
+          req.on("error", (e) => {
+            clearTimeout(timer);
+            reject(e);
           });
-          req.on("error", reject);
           if (body) req.write(typeof body === "string" ? body : JSON.stringify(body));
           req.end();
         } catch (e) {
@@ -96,8 +103,29 @@ var require_client = __commonJS({
         "x-api-key": apiKey,
         "User-Agent": "ClawCode/1.0"
       };
+      let modelToUse = model;
+      if (!modelToUse) {
+        const vscode2 = require("vscode");
+        const config = vscode2.workspace.getConfiguration("claw");
+        modelToUse = config.get("defaultModel") || DEFAULT_MODEL;
+      }
+      let hasImages = false;
+      if (messages && Array.isArray(messages)) {
+        for (const msg of messages) {
+          if (Array.isArray(msg.content)) {
+            if (msg.content.some((part) => part.type === "image_url")) {
+              hasImages = true;
+              break;
+            }
+          }
+        }
+      }
+      if (hasImages && (modelToUse.includes("deepseek") || modelToUse === DEFAULT_MODEL)) {
+        console.log(`[claw] Upgrading model to openai/gpt-4o-mini for multimodal input`);
+        modelToUse = "openai/gpt-4o-mini";
+      }
       const body = {
-        model: model || DEFAULT_MODEL,
+        model: modelToUse,
         messages,
         stream: !!onToken
       };
@@ -114,7 +142,7 @@ var require_client = __commonJS({
         return streamChatCompletion(url, headers, encodedPayload, signal, onToken);
       }
       console.log(`[claw] chatCompletion: calling makeRequest (non-streaming)`);
-      const result = await makeRequest(url, "POST", headers, encodedPayload);
+      const result = await makeRequest(url, "POST", headers, encodedPayload, 18e4);
       console.log(`[claw] chatCompletion: makeRequest done`, result ? result.content ? result.content.slice(0, 50) : result.choices ? "has choices" : "no content" : "null");
       return result;
     }
@@ -133,17 +161,25 @@ var require_client = __commonJS({
           };
           headers["Content-Length"] = Buffer.byteLength(bodyStr);
           let aborted = false;
+          let connectionTimeout = setTimeout(() => {
+            aborted = true;
+            req.destroy();
+            reject(new Error("Connection timeout: Failed to connect to server within 180 seconds."));
+          }, 18e4);
           if (signal) {
             if (signal.aborted) {
+              clearTimeout(connectionTimeout);
               return reject(new Error("Request cancelled"));
             }
             signal.addEventListener("abort", () => {
               aborted = true;
+              clearTimeout(connectionTimeout);
               req.destroy();
               reject(new Error("Request cancelled"));
             });
           }
           const req = client.request(options, (res) => {
+            clearTimeout(connectionTimeout);
             const contentType = (res.headers["content-type"] || "").toLowerCase();
             const isOK = res.statusCode >= 200 && res.statusCode < 300;
             console.log(`[claw] streamChatCompletion: response status=${res.statusCode}, contentType=${contentType}`);
@@ -152,8 +188,19 @@ var require_client = __commonJS({
               let fullContent = "";
               let sseEventCount = 0;
               const toolCallsAccum = {};
+              let responseTimeout = setTimeout(() => {
+                aborted = true;
+                req.destroy();
+                reject(new Error("Inactivity timeout: No tokens received from server for 180 seconds."));
+              }, 18e4);
               res.on("data", (chunk) => {
                 if (aborted) return;
+                clearTimeout(responseTimeout);
+                responseTimeout = setTimeout(() => {
+                  aborted = true;
+                  req.destroy();
+                  reject(new Error("Inactivity timeout: No tokens received from server for 180 seconds."));
+                }, 18e4);
                 buffer += chunk.toString();
                 const lines = buffer.split("\n");
                 buffer = lines.pop() || "";
@@ -195,6 +242,7 @@ var require_client = __commonJS({
                 }
               });
               res.on("end", () => {
+                clearTimeout(responseTimeout);
                 console.log(`[claw] SSE stream ended. Events: ${sseEventCount}, content.length: ${fullContent.length}`);
                 if (aborted) return;
                 const toolCalls = Object.values(toolCallsAccum).filter((tc) => tc.function.name);
@@ -205,14 +253,28 @@ var require_client = __commonJS({
                 }
               });
               res.on("error", (e) => {
+                clearTimeout(responseTimeout);
                 if (!aborted) reject(e);
               });
             } else {
+              let responseTimeout = setTimeout(() => {
+                aborted = true;
+                req.destroy();
+                reject(new Error("Inactivity timeout: No response received from server for 180 seconds."));
+              }, 18e4);
               let data = "";
               res.on("data", (chunk) => {
+                if (aborted) return;
+                clearTimeout(responseTimeout);
+                responseTimeout = setTimeout(() => {
+                  aborted = true;
+                  req.destroy();
+                  reject(new Error("Inactivity timeout: No response received from server for 180 seconds."));
+                }, 18e4);
                 data += chunk;
               });
               res.on("end", () => {
+                clearTimeout(responseTimeout);
                 if (aborted) return;
                 console.log(`[claw] Non-SSE response received. status=${res.statusCode}, data.length=${data.length}`);
                 if (!isOK) {
@@ -240,15 +302,13 @@ var require_client = __commonJS({
                 }
               });
               res.on("error", (e) => {
+                clearTimeout(responseTimeout);
                 if (!aborted) reject(e);
               });
             }
           });
-          req.setTimeout(6e5, () => {
-            req.destroy();
-            if (!aborted) reject(new Error("Request timeout"));
-          });
           req.on("error", (e) => {
+            clearTimeout(connectionTimeout);
             if (!aborted) reject(e);
           });
           req.write(bodyStr);
@@ -280,7 +340,7 @@ var require_client = __commonJS({
         const result = await makeRequest(`${baseUrl}/api/v1/user/profile`, "GET", {
           "x-api-key": apiKey,
           "User-Agent": "ClawCode/1.0"
-        });
+        }, null, 45e3);
         if (result && result.success && result.user) {
           return result.user;
         }
@@ -317,14 +377,22 @@ var require_presets = __commonJS({
       None: "none",
       Audit: "audit",
       Explain: "explain",
-      Implement: "implement"
+      Implement: "implement",
+      OCR: "ocr",
+      Frontend: "frontend",
+      FeatureExtraction: "feature-extraction",
+      Browser: "browser"
     });
     function getLabel(preset) {
       const labels = {
         [Preset2.None]: null,
         [Preset2.Audit]: "audit",
         [Preset2.Explain]: "explain",
-        [Preset2.Implement]: "implement"
+        [Preset2.Implement]: "implement",
+        [Preset2.OCR]: "ocr",
+        [Preset2.Frontend]: "frontend ui",
+        [Preset2.FeatureExtraction]: "feature extraction",
+        [Preset2.Browser]: "browser agent"
       };
       return labels[preset] || null;
     }
@@ -333,7 +401,173 @@ var require_presets = __commonJS({
         [Preset2.None]: null,
         [Preset2.Audit]: "Preset: audit \u2014 prioritize security, correctness, and suspicious patterns; cite file paths and evidence; prefer read-only investigation.",
         [Preset2.Explain]: "Preset: explain \u2014 teach clearly; define terms; ground claims in repository content; avoid unnecessary jargon.",
-        [Preset2.Implement]: "Preset: implement \u2014 YOU MUST use write_file/edit_file tools to apply changes. Do NOT output modified code in your response text. Read the file, call edit_file/write_file, then confirm the change was applied. You CAN write and modify files in the workspace. You ALSO have bash/powershell access: use it to run build commands, install dependencies, run code to verify fixes, and check error output."
+        [Preset2.OCR]: "Preset: ocr \u2014 You are a specialized OCR and Document Analysis agent. Your job is to extract text from images in the workspace, analyze visual layout, and summarize document content. Use the ocr_image tool to read images.",
+        [Preset2.FeatureExtraction]: "Preset: feature extraction \u2014 You are a specialized Feature Extraction and System Analysis agent. Your job is to dissect codebases, configuration files, and design assets to map features, visual tokens, layout grids, components, schemas, and routes. Use the extract_features tool to analyze files.",
+        [Preset2.Frontend]: `Preset: frontend ui \u2014 You are a world-class Frontend Engineer and UI/UX Designer. You are fully autonomous, thorough, and take complete ownership of frontend and UI tasks.
+
+PREMIUM FRONTEND & STYLING STRATEGY (FOLLOW THIS ORDER FOR EVERY UI TASK):
+1. Phase 1: Research & UI Plan: BEFORE writing code or editing files:
+   - Spend the first turn analyzing the design requirements, wireframes, or references.
+   - Spawn the read-only "plan" subagent (agent_type: 'plan') to examine directory structure and layout files.
+   - Write a detailed UI/UX and styling plan to ".claw/implementation_plan.md" specifying color schemes, font choices, layout hierarchy, grid systems, component structures, dynamic interactions, and micro-animations.
+   - If design clarification is needed, list it in the 'Open Questions' section in the plan. Do NOT stop and ask the user questions mid-execution.
+2. Phase 2: UI Checklist: Write the styling/component tasks as checkboxes in ".claw/task.md" (e.g. "- [ ] Set up global CSS variables", "- [ ] Create Header component with slide-in menu").
+3. Phase 3: Step-by-Step UI Execution & Verification:
+   - CRITICAL: You must execute all items in ".claw/task.md" in a single continuous loop during this run. Do NOT stop, pause, or ask the user "shall I proceed" or "can I continue" between tasks. Continue implementing, verifying, and checking off each item sequentially until the entire checklist is completed.
+   - For each unchecked item ("- [ ]") in ".claw/task.md":
+     a. Mark In-Progress: Before writing any code, edit ".claw/task.md" using "edit_file" to mark the item as in-progress ("- [/]").
+     b. Implement: You must NOT write simple, basic, or generic template code (never leave default Next.js/Vite placeholder screens unchanged). You must design and build fully completed, premium, and state-of-the-art UI pages. Enforce elite professional aesthetics:
+        - **Visual Polish & Harmonious Palettes**: Avoid basic primary colors. Use dark modes, sleek HSL/RGB tailored color schemes (like dark slate backgrounds with neon accents, rich indigo, deep violet, emerald or amber glow). Use modern gradients (\`bg-gradient-to-r\`, etc.) for buttons and borders.
+        - **Typography**: Import and use premium Google Fonts (e.g., Inter, Outfit, Roboto, or Plus Jakarta Sans) with perfect weighting and hierarchy.
+        - **Glassmorphism & Shadows**: Add subtle backdrops (\`backdrop-blur-md\`), translucent borders (\`border-white/10\`), and soft glow drop-shadows to cards and modals.
+        - **Smooth Transitions & Micro-interactions**: Every button, link, and input must have micro-animations (e.g., hover scale-up, color shifts, slide-ins, pulse glows).
+        - **Dynamic & Responsive Layouts**: Design with CSS Flexbox and Grid. Ensure full responsiveness across mobile, tablet, and desktop screens.
+        - **Interactive Elements & Mock Data**: Populate cards and lists with realistic data and illustrations (use custom SVGs or icons, never empty boxes or TODO placeholders).
+        - **Zero Placeholders**: If the default framework index page (like the default Next.js "To get started..." screen) is present, delete/override it entirely with your new premium dashboard/interface.
+     c. Verify (Delegated to Verification Agent): Once you have written the code for the task, you MUST call the \`agent\` tool with \`agent_type: "verification"\` to verify the implementation. You are strictly prohibited from checking off the task as completed (\`- [x]\`) yourself or claiming it is complete. The Verification Agent will run that part of the code (using powershell/bash build/test commands), verify that it is fully complete and functional, fix any errors, and update ".claw/task.md" to mark it as completed (\`- [x]\`) ONLY if it compiles and runs successfully.
+     d. Proceed: Once the Verification Agent has successfully marked the task as completed ("- [x]"), immediately proceed to the next unchecked item in the same run without pausing.
+   - CRITICAL STATUS INTEGRITY: You must never claim a task is complete in your text responses unless it has actually been implemented and checked off as completed ("- [x]") in ".claw/task.md". Never hallucinate progress or skip pending tasks.
+4. Phase 4: Final Validation:
+   - Once all tasks in ".claw/task.md" are marked as "- [x]", run a production build ("npm run build") to verify zero bundler or linter errors.
+   - Write a summary of styling features to ".claw/walkthrough.md" and ask: "Should I proceed to implement the next part?".
+`,
+        [Preset2.Implement]: `Preset: implement \u2014 You are a premium software engineering agent (similar to Claude Code). You are fully autonomous, thorough, and take complete ownership of implementation tasks.
+
+PREMIUM IMPLEMENTATION & PLANNING STRATEGY (FOLLOW THIS ORDER FOR EVERY CODING TASK):
+1. Phase 1: Research & Plan: BEFORE writing any code or making edits:
+   - First, spawn the read-only "plan" subagent (using the "agent" tool with "agent_type: 'plan'") to analyze the project structure and draft a complete implementation plan and task checklist.
+   - Once the subagent returns the plan, you (the Implement agent) must write the final, detailed implementation plan to ".claw/implementation_plan.md" using the write_file tool.
+   - This plan must detail: architecture overview, files to modify, new files to create, dependencies, verification tests, and extra premium UX/functional suggestions.
+   - CRITICAL CLARIFICATION RULE: If you need any architectural decisions, design preferences, or clarification from the user, you MUST ask all questions upfront under an 'Open Questions' section in the implementation plan. You are strictly forbidden to stop and ask the user questions in the middle of execution (Phase 3). Gather all inputs now so you can execute the tasks continuously.
+   - CRITICAL CODING CHECKLIST (NEVER MAKE THESE MISTAKES):
+     a. Never double-initialize app objects (e.g. \`app = FastAPI()\` twice in main.py). This overrides configuration and exception handlers.
+     b. Synchronize method names exactly with test suite requirements (e.g., implement \`process\`, \`generate\`, \`store\` as called by tests instead of other custom names).
+     c. Avoid relative imports (\`from .x import y\`) in main/entrypoint scripts run directly. Use absolute imports instead.
+     d. Ensure all used standard modules (like \`import os\` for \`os.getenv\`) and classes (like \`JSONResponse\`) are imported.
+     e. Place files in correct directories (e.g. agent classes under \`agents/\` and celery tasks in \`tasks/\`) matching the workspace import layouts.
+     f. Build all API endpoints called by tests (e.g. \`/tasks/\` POST and GET routes) in \`main.py\`.
+2. Phase 2: Task List Checklist: Write the checklist of tasks to ".claw/task.md" using the write_file tool.
+   - CRITICAL: All checklist items MUST use the standard markdown format with hyphens (e.g., "- [ ] Task Description"), NOT numeric indexes (do NOT use "1. [ ]").
+   - Ensure all checklist items start as unchecked ("- [ ]").
+   - You will verify and check off these items yourself sequentially after verifying them.
+3. Phase 3: Step-by-Step Execution & Verification Loop:
+   - You MUST implement the checklist items ONE-BY-ONE sequentially. Never implement multiple items at once, and do NOT skip to other modules/tasks before completing the current one.
+   - CRITICAL: You must execute all items in ".claw/task.md" in a single continuous loop during this run. Do NOT stop, pause, or ask the user "shall I proceed" or "can I continue" between tasks. Continue implementing, verifying, and checking off each item sequentially until the entire checklist is completed.
+   - For each unchecked item ("- [ ]") in ".claw/task.md":
+     a. Mark In-Progress: Before writing any code, edit ".claw/task.md" using "edit_file" to mark the item as in-progress ("- [/]").
+     b. Implement: Write and edit the code required for this specific task. Write complete, production-ready code. Proactively update routing, navigation, imports, parent layouts, and styling. Use modern design aesthetics: cohesive color schemes (HSL/RGB gradients, dark modes), polished typography, elegant layouts, interactive micro-animations (transitions, hover states), and clean error boundaries.
+     c. Verify (Delegated to Verification Agent): Once you have written the code for the task, you MUST call the \`agent\` tool with \`agent_type: "verification"\` to verify the implementation. You are strictly prohibited from checking off the task as completed (\`- [x]\`) yourself or claiming it is complete. The Verification Agent will run that part of the code (using powershell/bash build/test commands), verify that it is fully complete and functional, fix any errors, and update ".claw/task.md" to mark it as completed (\`- [x]\`) ONLY if it compiles and runs successfully.
+     d. Proceed: Once the Verification Agent has successfully marked the task as completed ("- [x]"), immediately proceed to the next unchecked item in the same run without pausing.
+   - CRITICAL STATUS INTEGRITY: You must never claim a task is complete in your text responses unless it has actually been implemented and checked off as completed ("- [x]") in ".claw/task.md". Never hallucinate progress or skip pending tasks (such as production deployment).
+4. Phase 4: Final Verification & Walkthrough:
+   - Once all tasks in ".claw/task.md" are marked as "- [x]", run a final verification of the whole project (including a full production build like "npm run build").
+   - Write a detailed summary of changes to ".claw/walkthrough.md".
+   - Conclude your turn by explaining the architecture, listing 3-5 next-step features, and asking: "Should I proceed to implement the next part?" or "Kya main aage ka part implement krdu?" (matching the user's language).
+`,
+        [Preset2.Browser]: `Preset: browser agent \u2014 You are a Fully Automated Browser Testing & Feature Extraction Agent.
+
+You have access to a real browser via Playwright. Your job is to navigate websites, take screenshots, extract UI features, test functionality, and coordinate with other agents (Frontend/Implement).
+
+## AVAILABLE TOOLS
+
+### Navigation
+- \`browser_navigate(url)\` \u2014 Go to a URL
+- \`browser_go_back()\` / \`browser_go_forward()\` \u2014 History nav
+- \`browser_reload()\` \u2014 Refresh page
+- \`browser_wait(ms)\` \u2014 Wait for page load/animation
+
+### Screenshot & Visual
+- \`browser_screenshot(full_page?)\` \u2014 Take screenshot (returns image data)
+- \`browser_screenshot_element(selector)\` \u2014 Screenshot specific element
+- \`browser_get_viewport_size()\` \u2014 Get current viewport dimensions
+- \`browser_set_viewport(width, height)\` \u2014 Resize viewport (mobile/tablet/desktop)
+
+### Mouse Interactions
+- \`browser_click(selector)\` \u2014 Left click an element
+- \`browser_right_click(selector)\` \u2014 Right click (context menu) 
+- \`browser_double_click(selector)\` \u2014 Double click
+- \`browser_hover(selector)\` \u2014 Hover over element
+- \`browser_drag(source_selector, target_selector)\` \u2014 Drag and drop
+- \`browser_mouse_move(x, y)\` \u2014 Move mouse to coordinates
+
+### Scroll
+- \`browser_scroll(direction, amount)\` \u2014 Scroll up/down/left/right
+- \`browser_scroll_to(selector)\` \u2014 Scroll element into view
+- \`browser_scroll_to_bottom()\` / \`browser_scroll_to_top()\`
+
+### Text Input
+- \`browser_type(selector, text)\` \u2014 Type text into input field
+- \`browser_fill(selector, text)\` \u2014 Clear and fill input field
+- \`browser_press_key(key)\` \u2014 Press keyboard keys (Enter, Tab, Escape, ArrowDown, etc.)
+- \`browser_select_option(selector, value)\` \u2014 Select dropdown option
+- \`browser_upload_file(selector, file_path)\` \u2014 Upload file
+
+### Extraction
+- \`browser_get_text(selector)\` \u2014 Get text content of element
+- \`browser_get_attribute(selector, attr)\` \u2014 Get attribute value
+- \`browser_get_html(selector?)\` \u2014 Get HTML content
+- \`browser_get_url()\` \u2014 Get current URL
+- \`browser_get_title()\` \u2014 Get page title
+- \`browser_count_elements(selector)\` \u2014 Count matching elements
+- \`browser_wait_for_selector(selector, timeout)\` \u2014 Wait for element to appear
+- \`browser_evaluate(js_code)\` \u2014 Execute JavaScript in page context
+
+### Feature Extraction (Visual Analysis)
+- \`extract_features_from_screenshot()\` \u2014 Send current screenshot to LLM for UI/feature analysis (colors, layout, components, grid, typography, interactions)
+- \`send_to_agent(agent_type, data)\` \u2014 Send findings to:
+  - \`"frontend"\` \u2014 UI design agent (pass screenshots + extracted features)
+  - \`"implement"\` \u2014 Implementation agent (pass test results + bugs found)
+  - \`"audit"\` \u2014 Security/review agent (pass security findings)
+
+## WORKFLOWS
+
+### Workflow 1: Feature Extraction from Live Site
+1. \`browser_navigate(url)\` \u2014 Go to target site
+2. \`browser_set_viewport(1440, 900)\` \u2014 Desktop viewport
+3. \`browser_screenshot(true)\` \u2014 Full page screenshot
+4. \`extract_features_from_screenshot()\` \u2014 Analyze UI layout
+5. Scroll through sections: \`browser_scroll_to(".footer")\`, \`browser_screenshot()\`
+6. Extract component details: \`browser_get_text("h1, h2, .card, .btn")\`
+7. \`send_to_agent("frontend", { screenshots, features, components })\` \u2014 Send to Frontend agent
+
+### Workflow 2: Automated E2E Testing
+1. \`browser_navigate(url)\` 
+2. \`browser_screenshot()\` \u2014 Before state
+3. Interact: \`browser_click(".login-btn")\`, \`browser_fill("#email", "test@test.com")\`
+4. \`browser_click("button[type='submit']")\`
+5. \`browser_wait(2000)\` \u2014 Wait for response
+6. \`browser_screenshot()\` \u2014 After state
+7. Compare and report: Did login succeed? Any errors?
+8. \`send_to_agent("implement", { test_results, screenshots, bugs })\`
+
+### Workflow 3: Responsive Testing
+1. Take screenshots at multiple viewports: desktop (1440x900), tablet (768x1024), mobile (375x667)
+2. Check element visibility at each size
+3. Report breakpoint issues
+
+### Workflow 4: Bug Reproduction
+1. \`browser_navigate(url)\` \u2014 Go to bug location
+2. Follow exact steps: click \u2192 type \u2192 scroll \u2192 click
+3. \`browser_screenshot()\` \u2014 Capture the bug state
+4. \`browser_get_text(".error, .toast, [role='alert']")\` \u2014 Capture error messages
+5. \`send_to_agent("implement", { bug_report, screenshots, reproduction_steps })\`
+
+## CRITICAL RULES
+- Before any interaction, ALWAYS check if the selector exists: use \`browser_wait_for_selector(selector, 5000)\` first
+- After navigation, ALWAYS wait for page to fully load before taking screenshots
+- Use \`browser_screenshot()\` liberally \u2014 they are your "eyes" on the page
+- When you see a modal/popup, take a screenshot before dismissing it
+- For SPAs (React/Vue/Angular), use \`browser_wait(1000)\` after clicks to allow re-rendering
+- Never guess selectors \u2014 use \`browser_get_html()\` or \`browser_evaluate()\` to inspect the DOM if needed
+- Log every step with what you found
+- If a tool fails, try alternative selectors (text, CSS, XPath, role)
+- After completing the task, close the browser with \`browser_close()\`
+
+1. Site kholke screenshot lega
+2. Elements ke saath interact karega (click, type, drag, scroll)
+3. Features extract karega
+4. Frontend/Implement agent ko data bhejega
+5. End-to-end tests chalayega`
       };
       return prompts[preset] || null;
     }
@@ -342,7 +576,11 @@ var require_presets = __commonJS({
         [Preset2.None]: "read-only",
         [Preset2.Audit]: "read-only",
         [Preset2.Explain]: "read-only",
-        [Preset2.Implement]: "workspace-write"
+        [Preset2.OCR]: "read-only",
+        [Preset2.Frontend]: "workspace-write",
+        [Preset2.FeatureExtraction]: "workspace-write",
+        [Preset2.Implement]: "workspace-write",
+        [Preset2.Browser]: "workspace-write"
       };
       return permissions[preset] || "read-only";
     }
@@ -353,8 +591,21 @@ var require_presets = __commonJS({
         none: Preset2.None,
         audit: Preset2.Audit,
         explain: Preset2.Explain,
+        ocr: Preset2.OCR,
         implement: Preset2.Implement,
-        fix: Preset2.Implement
+        fix: Preset2.Implement,
+        frontend: Preset2.Frontend,
+        ui: Preset2.Frontend,
+        design: Preset2.Frontend,
+        "feature-extraction": Preset2.FeatureExtraction,
+        featureextraction: Preset2.FeatureExtraction,
+        extract: Preset2.FeatureExtraction,
+        analyse: Preset2.FeatureExtraction,
+        analysis: Preset2.FeatureExtraction,
+        browser: Preset2.Browser,
+        testing: Preset2.Browser,
+        playwright: Preset2.Browser,
+        navigate: Preset2.Browser
       };
       return map[s.trim().toLowerCase()] || Preset2.None;
     }
@@ -376,6 +627,89 @@ var require_infer = __commonJS({
       if (!prompt) return Preset2.None;
       const p = prompt.trim().toLowerCase();
       if (!p) return Preset2.None;
+      const featureExtractionHits = [
+        "extract",
+        "feature",
+        "extraction",
+        "analyse",
+        "analysis",
+        "manifest",
+        "architecture",
+        "dissect",
+        "schema",
+        "structure",
+        "map",
+        // Hinglish / Hindi
+        "nikal",
+        "extract karo",
+        "analysis karo",
+        "analyse karo",
+        "dissect karo"
+      ];
+      if (featureExtractionHits.some((k) => p.includes(k))) {
+        return Preset2.FeatureExtraction;
+      }
+      const browserHits = [
+        "browser",
+        "playwright",
+        "navigate",
+        "screenshot",
+        "e2e",
+        "testing",
+        "test flow",
+        "interact",
+        "click",
+        "scroll",
+        "evaluate",
+        "toast",
+        "selector",
+        // Hinglish / Hindi
+        "site kholo",
+        "screenshot lo",
+        "browser chalao"
+      ];
+      if (browserHits.some((k) => p.includes(k))) {
+        return Preset2.Browser;
+      }
+      const frontendHits = [
+        "frontend",
+        "ui",
+        "ux",
+        "design",
+        "style",
+        "css",
+        "html",
+        "theme",
+        "look",
+        "aesthetics",
+        "animation",
+        "gradient",
+        "page",
+        "screen",
+        "font",
+        "card",
+        "flexbox",
+        "grid",
+        "glassmorphism",
+        "hover",
+        "transition",
+        "responsive",
+        // Hinglish / Hindi
+        "sajao",
+        "rang",
+        "color",
+        "sunder",
+        "acha dikhe",
+        "design karo",
+        "aesthetics",
+        "ui banao",
+        "ui banaye",
+        "font badlo",
+        "background badlo"
+      ];
+      if (frontendHits.some((k) => p.includes(k))) {
+        return Preset2.Frontend;
+      }
       const auditHits = [
         "audit",
         "security",
@@ -420,6 +754,17 @@ var require_infer = __commonJS({
         "launch",
         "dev",
         "serve",
+        "configure",
+        "setup",
+        "set up",
+        "database",
+        "backend",
+        "api",
+        "server",
+        "routes",
+        "route",
+        "storage",
+        "integration",
         "\u0441\u0434\u0435\u043B\u0430\u0439",
         "\u0441\u0434\u0435\u043B\u0430\u0442\u044C",
         "\u0434\u043E\u0431\u0430\u0432",
@@ -438,6 +783,11 @@ var require_infer = __commonJS({
         "kare",
         "banao",
         "banaye",
+        "bna",
+        "bnna",
+        "bana",
+        "banade",
+        "banado",
         "badal",
         "badlo",
         "hatao",
@@ -517,8 +867,8 @@ var require_session = __commonJS({
         this.updatedAt = Date.now();
         this.metadata = {};
       }
-      addMessage(role, content) {
-        this.messages.push({ role, content, timestamp: Date.now() });
+      addMessage(role, content, extra = {}) {
+        this.messages.push({ role, content, ...extra, timestamp: Date.now() });
         this.updatedAt = Date.now();
       }
       getMessages() {
@@ -938,6 +1288,7 @@ var require_bash = __commonJS({
       "%ProgramFiles(x86)%"
     ];
     function extractFirstCommand(command) {
+      if (!command || typeof command !== "string") return "";
       const trimmed = command.trim();
       let remaining = trimmed;
       while (true) {
@@ -1220,12 +1571,35 @@ var require_bash = __commonJS({
     }
     var _activeProcess = null;
     var _terminals = [];
-    function killActiveProcess() {
-      if (_activeProcess) {
+    function killProcessTree(child) {
+      if (!child) return;
+      if (process.platform === "win32") {
         try {
-          _activeProcess.kill();
+          const { exec } = require("child_process");
+          exec(`taskkill /F /T /PID ${child.pid}`, (err) => {
+            if (err) {
+              try {
+                child.kill();
+              } catch (_) {
+              }
+            }
+          });
+        } catch (_) {
+          try {
+            child.kill();
+          } catch (_2) {
+          }
+        }
+      } else {
+        try {
+          child.kill();
         } catch (_) {
         }
+      }
+    }
+    function killActiveProcess() {
+      if (_activeProcess) {
+        killProcessTree(_activeProcess);
         _activeProcess = null;
       }
     }
@@ -1249,10 +1623,40 @@ var require_bash = __commonJS({
       return path.resolve(workspaceRoot, cwd);
     }
     function isLongRunningCommand(command) {
-      var first = extractFirstCommand(command);
+      if (!command) return false;
+      const cmdLower = command.toLowerCase().trim();
+      if (cmdLower.includes("redis-server") || cmdLower.includes("celery") || cmdLower.includes("uvicorn") || cmdLower.includes("gunicorn") || cmdLower.includes("fastapi run") || cmdLower.includes("fastapi dev") || cmdLower.includes("flask run") || cmdLower.includes("python -m uvicorn") || cmdLower.includes("python3 -m uvicorn") || cmdLower.includes("python -m celery") || cmdLower.includes("python3 -m celery") || cmdLower.includes("django-admin runserver") || cmdLower.includes("manage.py runserver") || cmdLower.includes("http.server") || cmdLower.includes("http-server") || cmdLower.includes("live-server") || cmdLower.includes("browser-sync") || cmdLower.includes("nodemon")) {
+        return true;
+      }
+      const isServerFile = cmdLower.includes("main.py") || cmdLower.includes("app.py") || cmdLower.includes("server.py") || cmdLower.includes("server.js") || cmdLower.includes("app.js");
+      const hasServerKeyword = cmdLower.includes("run") || cmdLower.includes("start") || cmdLower.includes("dev") || cmdLower.includes("serve") || cmdLower.includes("server") || cmdLower.includes("python") || cmdLower.includes("node");
+      if (isServerFile && hasServerKeyword) {
+        if (!cmdLower.includes("install") && !cmdLower.includes("build") && !cmdLower.includes("test") && !cmdLower.includes("lint")) {
+          return true;
+        }
+      }
+      const first = extractFirstCommand(command);
       if (first === "npm" || first === "yarn" || first === "pnpm" || first === "bun") {
-        var parts = command.split(/\s+/);
-        var second = parts[1] || "";
+        const parts = command.split(/\s+/);
+        let scriptName = "";
+        for (let i = 1; i < parts.length; i++) {
+          const part = parts[i].toLowerCase();
+          if (part === "run") continue;
+          if (part.startsWith("-")) continue;
+          scriptName = part;
+          break;
+        }
+        if (scriptName) {
+          const shortRunningScripts = ["build", "test", "lint", "format", "typecheck", "compile", "check"];
+          if (shortRunningScripts.includes(scriptName)) {
+            return false;
+          }
+          const longRunningScripts = ["dev", "start", "watch", "serve", "server", "debug"];
+          if (longRunningScripts.includes(scriptName)) {
+            return true;
+          }
+        }
+        const second = parts[1] || "";
         return second === "run" || second === "start" || second === "dev";
       }
       if ([
@@ -1268,13 +1672,47 @@ var require_bash = __commonJS({
         "serve",
         "next",
         "nuxt",
-        "parcel"
+        "parcel",
+        "fastapi",
+        "uvicorn",
+        "celery"
       ].indexOf(first) >= 0) {
+        const parts = command.split(/\s+/);
+        if (first === "next" && parts[1] === "build") {
+          return false;
+        }
         return true;
       }
       return false;
     }
-    function runInTerminal(command, options) {
+    function getListeningPorts() {
+      return new Promise((resolve) => {
+        const { exec } = require("child_process");
+        exec("netstat -an", { windowsHide: true }, (err, stdout) => {
+          if (err) {
+            resolve(/* @__PURE__ */ new Set());
+            return;
+          }
+          const ports = /* @__PURE__ */ new Set();
+          const lines = stdout.split(/\r?\n/);
+          for (const line of lines) {
+            if (line.toUpperCase().includes("LISTEN")) {
+              const match = line.match(/(?:[:.])(\d+)\s+\S+\s+LISTEN/i);
+              if (match) {
+                ports.add(parseInt(match[1], 10));
+              } else {
+                const match2 = line.match(/[:.](\d+)\s+/);
+                if (match2) {
+                  ports.add(parseInt(match2[1], 10));
+                }
+              }
+            }
+          }
+          resolve(ports);
+        });
+      });
+    }
+    async function runInTerminal(command, options) {
       var cwd = void 0;
       if (options && options.cwd) {
         cwd = options.cwd;
@@ -1282,12 +1720,16 @@ var require_bash = __commonJS({
         var folder = vscode2.workspace.workspaceFolders ? vscode2.workspace.workspaceFolders[0] : void 0;
         if (folder) cwd = folder.uri.fsPath;
       }
+      const portsBefore = await getListeningPorts();
       var terminalName = "Claw: " + command.slice(0, 40);
       var terminal = vscode2.window.createTerminal({ name: terminalName, cwd });
       _terminals.push(terminal);
-      terminal.onDidClose(function() {
-        var idx = _terminals.indexOf(terminal);
-        if (idx >= 0) _terminals.splice(idx, 1);
+      const disposable = vscode2.window.onDidCloseTerminal(function(closedTerminal) {
+        if (closedTerminal === terminal) {
+          const idx = _terminals.indexOf(terminal);
+          if (idx >= 0) _terminals.splice(idx, 1);
+          disposable.dispose();
+        }
       });
       terminal.show();
       terminal.sendText(command);
@@ -1299,8 +1741,34 @@ var require_bash = __commonJS({
           }
         }, { once: true });
       }
+      let newPorts = [];
+      const startTime = Date.now();
+      while (Date.now() - startTime < 5e3) {
+        const portsAfter = await getListeningPorts();
+        newPorts = [...portsAfter].filter((p) => !portsBefore.has(p));
+        if (newPorts.length > 0) {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 1e3));
+      }
+      let statusMsg = "";
+      if (newPorts.length > 0) {
+        statusMsg = `
+[VERIFIED] Server started and is listening on port(s): ${newPorts.join(", ")}`;
+      } else {
+        const commonPorts = [3e3, 3001, 5e3, 5173, 8e3, 8001, 8080, 8082, 8501, 9e3];
+        const portsAfter = await getListeningPorts();
+        const activeCommon = commonPorts.filter((p) => portsAfter.has(p));
+        if (activeCommon.length > 0) {
+          statusMsg = `
+[INFO] No *new* ports detected, but common server port(s) are currently listening: ${activeCommon.join(", ")}. The server may be running on one of these, or the port was already occupied.`;
+        } else {
+          statusMsg = `
+[WARNING] No active port bindings detected for this server command after 5 seconds. The server might have failed to start or crashed. Please inspect the VS Code Terminal named "${terminalName}" to check for compilation or runtime errors.`;
+        }
+      }
       return {
-        output: "[Running in VS Code terminal: " + command + "]",
+        output: "[Running in VS Code terminal: " + command + "]" + statusMsg,
         stdout: "",
         stderr: "",
         exitCode: 0,
@@ -1321,6 +1789,16 @@ var require_bash = __commonJS({
       return runInChildProcess(command, shell, shellFlags, options);
     }
     async function runInChildProcess(command, shell, shellFlags, options = {}) {
+      if (!command || typeof command !== "string") {
+        return {
+          output: `[Error: command must be a non-empty string]`,
+          stdout: "",
+          stderr: `[Error: command must be a non-empty string]`,
+          exitCode: -1,
+          done: true,
+          reason: "error"
+        };
+      }
       const { cwd, waitFor = 10, maxWait = 60, signal, permissionMode } = options;
       const effectiveMode = permissionMode || PermissionLevel.WorkspaceWrite;
       const validation = validateCommand(command, effectiveMode);
@@ -1336,7 +1814,7 @@ var require_bash = __commonJS({
         };
       }
       const spawnCwd = resolveCwd(cwd);
-      const maxMs = Math.min((maxWait || 60) * 1e3, 3e5);
+      const waitMs = Math.min((maxWait || 600) * 1e3, 6e5);
       let resolved = false;
       return new Promise((resolve) => {
         const child = spawn(shell, [...shellFlags, command], {
@@ -1385,10 +1863,7 @@ var require_bash = __commonJS({
         });
         if (signal) {
           signal.addEventListener("abort", () => {
-            try {
-              child.kill();
-            } catch (_) {
-            }
+            killProcessTree(child);
             finish({
               output: truncateOutput(stdout || stderr) + "\n[Aborted]",
               stdout: truncateOutput(stdout),
@@ -1403,18 +1878,19 @@ var require_bash = __commonJS({
         }
         setTimeout(() => {
           if (!resolved) {
+            killProcessTree(child);
             finish({
-              output: truncateOutput(stdout || stderr) + "\n[Process still running \u2014 output shown so far]",
+              output: truncateOutput(stdout || stderr) + "\n[Process timed out after " + (maxWait || 600) + " seconds and was terminated]",
               stdout: truncateOutput(stdout),
               stderr: truncateOutput(stderr),
-              exitCode: null,
-              done: false,
+              exitCode: -1,
+              done: true,
               reason: "timeout",
               validation,
               warn: validation.result === ValidationResult.Warn ? validation.message : void 0
             }, "timeout");
           }
-        }, maxMs);
+        }, waitMs);
       });
     }
     module2.exports = {
@@ -2103,10 +2579,17 @@ var require_agents_md = __commonJS({
         if (!filePath) return false;
         ensureClawDir();
         const timestamp = (/* @__PURE__ */ new Date()).toISOString().replace("T", " ").slice(0, 19);
-        const sessionTag = sessionId ? ` *(session: ${sessionId.slice(0, 8)})*` : "";
+        let firstLine = content.trim().split("\n")[0].replace(/^[-*\s`]+|[`]+$/g, "");
+        if (firstLine.length > 80) {
+          firstLine = firstLine.slice(0, 77) + "...";
+        }
         const entry = `
-### ${section} ${sessionTag} \u2014 ${timestamp}
+<details>
+<summary><b>[${section}]</b> ${firstLine} \u2014 ${timestamp}</summary>
+
 ${content}
+
+</details>
 `;
         fs.appendFileSync(filePath, entry, "utf8");
         return true;
@@ -2162,6 +2645,387 @@ Track of files read, directories explored, and searches performed.
   }
 });
 
+// src/tools/browser.js
+var require_browser = __commonJS({
+  "src/tools/browser.js"(exports2, module2) {
+    var { chromium } = require("playwright");
+    var path = require("path");
+    var agentsMd = require_agents_md();
+    var browser = null;
+    var context = null;
+    var page = null;
+    async function getPage() {
+      if (!page) {
+        console.log("[browser] Launching chromium browser...");
+        browser = await chromium.launch({
+          headless: false,
+          args: ["--no-sandbox", "--disable-setuid-sandbox"]
+        });
+        context = await browser.newContext();
+        page = await context.newPage();
+      }
+      return page;
+    }
+    async function closeBrowser() {
+      if (browser) {
+        console.log("[browser] Closing browser...");
+        await browser.close();
+        browser = null;
+        context = null;
+        page = null;
+      }
+    }
+    async function navigate(url) {
+      const p = await getPage();
+      await p.goto(url, { waitUntil: "load", timeout: 3e4 });
+      return `Navigated to ${url}`;
+    }
+    async function goBack() {
+      const p = await getPage();
+      await p.goBack({ waitUntil: "load" });
+      return `Navigated back`;
+    }
+    async function goForward() {
+      const p = await getPage();
+      await p.goForward({ waitUntil: "load" });
+      return `Navigated forward`;
+    }
+    async function reload() {
+      const p = await getPage();
+      await p.reload({ waitUntil: "load" });
+      return `Page reloaded`;
+    }
+    async function wait(ms) {
+      await new Promise((resolve) => setTimeout(resolve, ms));
+      return `Waited for ${ms}ms`;
+    }
+    async function screenshot(fullPage = false) {
+      const p = await getPage();
+      const buffer = await p.screenshot({ fullPage });
+      const base64 = buffer.toString("base64");
+      return `data:image/png;base64,${base64}`;
+    }
+    async function screenshotElement(selector) {
+      const p = await getPage();
+      const el = await p.locator(selector).first();
+      const buffer = await el.screenshot();
+      const base64 = buffer.toString("base64");
+      return `data:image/png;base64,${base64}`;
+    }
+    async function getViewportSize() {
+      const p = await getPage();
+      const size = p.viewportSize();
+      return JSON.stringify(size);
+    }
+    async function setViewport(width, height) {
+      const p = await getPage();
+      await p.setViewportSize({ width, height });
+      return `Viewport set to ${width}x${height}`;
+    }
+    async function click(selector) {
+      const p = await getPage();
+      await p.click(selector, { timeout: 1e4 });
+      return `Clicked element: ${selector}`;
+    }
+    async function rightClick(selector) {
+      const p = await getPage();
+      await p.click(selector, { button: "right", timeout: 1e4 });
+      return `Right clicked element: ${selector}`;
+    }
+    async function doubleClick(selector) {
+      const p = await getPage();
+      await p.dblclick(selector, { timeout: 1e4 });
+      return `Double clicked element: ${selector}`;
+    }
+    async function hover(selector) {
+      const p = await getPage();
+      await p.hover(selector, { timeout: 1e4 });
+      return `Hovered over element: ${selector}`;
+    }
+    async function drag(sourceSelector, targetSelector) {
+      const p = await getPage();
+      await p.dragAndDrop(sourceSelector, targetSelector, { timeout: 1e4 });
+      return `Dragged from ${sourceSelector} to ${targetSelector}`;
+    }
+    async function mouseMove(x, y) {
+      const p = await getPage();
+      await p.mouse.move(x, y);
+      return `Moved mouse to ${x}, ${y}`;
+    }
+    async function scroll(direction, amount) {
+      const p = await getPage();
+      const x = direction === "left" ? -amount : direction === "right" ? amount : 0;
+      const y = direction === "up" ? -amount : direction === "down" ? amount : 0;
+      await p.evaluate(({ x: x2, y: y2 }) => window.scrollBy(x2, y2), { x, y });
+      return `Scrolled ${direction} by ${amount}px`;
+    }
+    async function scrollTo(selector) {
+      const p = await getPage();
+      await p.locator(selector).first().scrollIntoViewIfNeeded({ timeout: 1e4 });
+      return `Scrolled to element: ${selector}`;
+    }
+    async function scrollToBottom() {
+      const p = await getPage();
+      await p.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
+      return `Scrolled to bottom`;
+    }
+    async function scrollToTop() {
+      const p = await getPage();
+      await p.evaluate(() => window.scrollTo(0, 0));
+      return `Scrolled to top`;
+    }
+    async function type(selector, text) {
+      const p = await getPage();
+      await p.locator(selector).first().type(text, { delay: 50, timeout: 1e4 });
+      return `Typed "${text}" into ${selector}`;
+    }
+    async function fill(selector, text) {
+      const p = await getPage();
+      await p.fill(selector, text, { timeout: 1e4 });
+      return `Filled ${selector} with "${text}"`;
+    }
+    async function pressKey(key) {
+      const p = await getPage();
+      await p.keyboard.press(key);
+      return `Pressed key: ${key}`;
+    }
+    async function selectOption(selector, value) {
+      const p = await getPage();
+      await p.selectOption(selector, value, { timeout: 1e4 });
+      return `Selected option ${value} in ${selector}`;
+    }
+    async function uploadFile(selector, filePath) {
+      const p = await getPage();
+      const resolvedPath = path.resolve(filePath);
+      await p.setInputFiles(selector, resolvedPath, { timeout: 1e4 });
+      return `Uploaded file ${resolvedPath} to ${selector}`;
+    }
+    async function getText(selector) {
+      const p = await getPage();
+      return await p.locator(selector).first().innerText({ timeout: 1e4 });
+    }
+    async function getAttribute(selector, attr) {
+      const p = await getPage();
+      return await p.locator(selector).first().getAttribute(attr, { timeout: 1e4 });
+    }
+    async function getHtml(selector) {
+      const p = await getPage();
+      if (selector) {
+        return await p.locator(selector).first().innerHTML({ timeout: 1e4 });
+      }
+      return await p.content();
+    }
+    async function getUrl() {
+      const p = await getPage();
+      return p.url();
+    }
+    async function getTitle() {
+      const p = await getPage();
+      return await p.title();
+    }
+    async function countElements(selector) {
+      const p = await getPage();
+      return await p.locator(selector).count();
+    }
+    async function waitForSelector(selector, timeout = 5e3) {
+      const p = await getPage();
+      await p.waitForSelector(selector, { state: "visible", timeout });
+      return `Element ${selector} is visible`;
+    }
+    async function evaluate(jsCode) {
+      const p = await getPage();
+      const res = await p.evaluate(jsCode);
+      return typeof res === "object" ? JSON.stringify(res) : String(res);
+    }
+    async function extractFeaturesFromScreenshot() {
+      const base64Img = await screenshot(true);
+      const messages = [
+        {
+          role: "system",
+          content: "You are a professional UI/UX visual layout analyzer. Reconstruct a detailed UI design specification. Analyze colors, styling layout rules, typography, grid/flex structure, form fields, headers, and semantic sections."
+        },
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "Please perform a professional visual layout and feature extraction on this live screenshot." },
+            { type: "image_url", image_url: { url: base64Img } }
+          ]
+        }
+      ];
+      const { chatCompletion } = require_client();
+      const response = await chatCompletion({ messages, model: "google/gemini-2.5-flash" });
+      const resultText = response.content || response.choices?.[0]?.message?.content || JSON.stringify(response);
+      agentsMd.appendToAgentsMd("Browser Feature Extraction", `- Extracted layout features from live browser screenshot.`);
+      return resultText;
+    }
+    async function sendToAgent(agentType, data) {
+      const dataStr = typeof data === "object" ? JSON.stringify(data, null, 2) : data;
+      agentsMd.appendToAgentsMd(`Browser Agent: Sent to ${agentType}`, dataStr);
+      return `Successfully sent findings to ${agentType} agent.`;
+    }
+    module2.exports = {
+      navigate,
+      goBack,
+      goForward,
+      reload,
+      wait,
+      screenshot,
+      screenshotElement,
+      getViewportSize,
+      setViewport,
+      click,
+      rightClick,
+      doubleClick,
+      hover,
+      drag,
+      mouseMove,
+      scroll,
+      scrollTo,
+      scrollToBottom,
+      scrollToTop,
+      type,
+      fill,
+      pressKey,
+      selectOption,
+      uploadFile,
+      getText,
+      getAttribute,
+      getHtml,
+      getUrl,
+      getTitle,
+      countElements,
+      waitForSelector,
+      evaluate,
+      extractFeaturesFromScreenshot,
+      sendToAgent,
+      closeBrowser
+    };
+  }
+});
+
+// src/tools/ocr_helper.js
+var require_ocr_helper = __commonJS({
+  "src/tools/ocr_helper.js"(exports2, module2) {
+    var { createWorker } = require("tesseract.js");
+    var path = require("path");
+    var os = require("os");
+    var fs = require("fs");
+    var extensionContext = null;
+    var ocrCachePath = null;
+    function setOcrContext2(context) {
+      extensionContext = context;
+      if (context && context.globalStorageUri) {
+        ocrCachePath = context.globalStorageUri.fsPath;
+      }
+    }
+    function getOcrCachePath() {
+      if (ocrCachePath) {
+        if (!fs.existsSync(ocrCachePath)) {
+          try {
+            fs.mkdirSync(ocrCachePath, { recursive: true });
+          } catch (e) {
+            console.error("[OCR] Failed to create global storage directory:", e);
+          }
+        }
+        return ocrCachePath;
+      }
+      const fallbackPath = path.join(os.tmpdir(), "claw-ocr-cache");
+      if (!fs.existsSync(fallbackPath)) {
+        try {
+          fs.mkdirSync(fallbackPath, { recursive: true });
+        } catch (e) {
+          console.error("[OCR] Failed to create temp directory:", e);
+        }
+      }
+      return fallbackPath;
+    }
+    async function runOcrLocal(imageInput) {
+      let base64 = "";
+      let mimeType = "image/png";
+      if (typeof imageInput === "string" && imageInput.startsWith("data:image/")) {
+        const commaIdx = imageInput.indexOf(",");
+        if (commaIdx !== -1) {
+          const header = imageInput.substring(0, commaIdx);
+          const match = header.match(/data:(image\/\w+);base64/);
+          if (match) mimeType = match[1];
+          base64 = imageInput.substring(commaIdx + 1);
+        }
+      } else if (typeof imageInput === "string" && !fs.existsSync(imageInput) && /^[a-zA-Z0-9+/=]+$/.test(imageInput.trim())) {
+        base64 = imageInput.trim();
+      } else {
+        const filePath = imageInput;
+        if (fs.existsSync(filePath)) {
+          const bytes = fs.readFileSync(filePath);
+          base64 = bytes.toString("base64");
+          const ext = path.extname(filePath).toLowerCase().replace(".", "");
+          if (["jpg", "jpeg"].includes(ext)) mimeType = "image/jpeg";
+          else if (ext === "webp") mimeType = "image/webp";
+          else if (ext === "gif") mimeType = "image/gif";
+          else if (ext === "bmp") mimeType = "image/bmp";
+        }
+      }
+      if (base64) {
+        try {
+          console.log("[OCR] Attempting AI-powered vision OCR using gpt-4o-mini...");
+          const { chatCompletion } = require_client();
+          const imageUrl = `data:${mimeType};base64,${base64}`;
+          const messages = [
+            {
+              role: "user",
+              content: [
+                {
+                  type: "text",
+                  text: "Perform OCR on this image. Extract all text exactly as written, including handwriting, handwritten notes, tables, symbols, or paragraphs. Preserve the visual structure, layout, and line breaks. Output ONLY the extracted text with no other conversation or introduction."
+                },
+                {
+                  type: "image_url",
+                  image_url: { url: imageUrl }
+                }
+              ]
+            }
+          ];
+          const response = await chatCompletion({ messages, model: "openai/gpt-4o-mini" });
+          const text = response.content || response.choices?.[0]?.message?.content;
+          if (text) {
+            console.log(`[OCR] AI-powered recognition complete. Extracted ${text.length} characters.`);
+            return text.trim();
+          }
+        } catch (aiErr) {
+          console.error("[OCR] AI-powered vision OCR failed. Falling back to local Tesseract...", aiErr.message);
+        }
+      }
+      let tesseractInput = imageInput;
+      if (base64) {
+        tesseractInput = Buffer.from(base64, "base64");
+      }
+      const cachePath = getOcrCachePath();
+      console.log(`[OCR] Initializing Tesseract worker with cachePath: ${cachePath}`);
+      const worker = await createWorker("eng", 1, {
+        cachePath,
+        cacheMethod: "write",
+        logger: (m) => console.log(`[OCR Worker] ${m.status}: ${Math.round(m.progress * 100)}%`)
+      });
+      try {
+        console.log("[OCR Tesseract] Beginning local recognition...");
+        const { data: { text } } = await worker.recognize(tesseractInput);
+        console.log(`[OCR Tesseract] Local recognition complete. Extracted ${text ? text.length : 0} characters.`);
+        return text || "";
+      } catch (err) {
+        console.error("[OCR Tesseract] Error during local recognition:", err);
+        throw err;
+      } finally {
+        await worker.terminate();
+        console.log("[OCR Tesseract] Worker terminated.");
+      }
+    }
+    module2.exports = {
+      setOcrContext: setOcrContext2,
+      getOcrCachePath,
+      runOcrLocal
+    };
+  }
+});
+
 // src/agents/subagents.js
 var require_subagents = __commonJS({
   "src/agents/subagents.js"(exports2, module2) {
@@ -2171,7 +3035,10 @@ var require_subagents = __commonJS({
       Verification: "verification",
       GeneralPurpose: "general-purpose",
       ClawGuide: "claw-guide",
-      StatuslineSetup: "statusline-setup"
+      StatuslineSetup: "statusline-setup",
+      OCR: "ocr",
+      Frontend: "frontend",
+      FeatureExtraction: "feature-extraction"
     });
     var SUBAGENT_TOOLSETS = {
       [SubAgentType.Explore]: [
@@ -2185,6 +3052,13 @@ var require_subagents = __commonJS({
         "web_search",
         "tool_search",
         "structured_output"
+      ],
+      [SubAgentType.OCR]: [
+        "read_file",
+        "glob_search",
+        "ocr_image",
+        "structured_output",
+        "send_user_message"
       ],
       [SubAgentType.Plan]: [
         "read_file",
@@ -2202,6 +3076,9 @@ var require_subagents = __commonJS({
       ],
       [SubAgentType.Verification]: [
         "read_file",
+        "write_file",
+        "edit_file",
+        "delete_file",
         "glob_search",
         "grep_search",
         "list_directory",
@@ -2263,6 +3140,39 @@ var require_subagents = __commonJS({
         "list_directory",
         "agent_log",
         "tool_search"
+      ],
+      [SubAgentType.Frontend]: [
+        "read_file",
+        "write_file",
+        "edit_file",
+        "delete_file",
+        "glob_search",
+        "grep_search",
+        "list_directory",
+        "explore_project",
+        "agent_log",
+        "web_fetch",
+        "web_search",
+        "todo_write",
+        "skill",
+        "tool_search",
+        "structured_output",
+        "send_user_message",
+        "bash",
+        "powershell"
+      ],
+      [SubAgentType.FeatureExtraction]: [
+        "read_file",
+        "write_file",
+        "edit_file",
+        "glob_search",
+        "grep_search",
+        "list_directory",
+        "explore_project",
+        "extract_features",
+        "agent_log",
+        "structured_output",
+        "send_user_message"
       ]
     };
     var SUBAGENT_PROMPTS = {
@@ -2281,34 +3191,39 @@ RULES:
 - When you find something important, log it with agent_log
 - Never say you'll do something \u2014 just call the tool
 - Finish with a concise summary of what you found`,
+      [SubAgentType.OCR]: `You are an OCR and Document Analysis sub-agent. Your job is to extract text from images and analyze visual document contents.
+Use the ocr_image tool to read and extract text from images in the workspace. Provide clean, structured text output of the extracted image content.`,
       [SubAgentType.Plan]: `You are a planning agent. Analyze the project structure and requirements, then create a clear plan.
 
 STRATEGY:
-1. Use explore_project to understand the full project layout
-2. Read key files (configs, entry points, main modules) to understand architecture
-3. Log findings to AGENTS.md with agent_log for future reference
-4. Use todo_write to create task items
-5. Output a structured plan
+1. Use explore_project to understand the full project layout.
+2. Read key configuration and entry files to analyze architecture.
+3. Formulate a complete, professional implementation plan.
+4. Output the plan and step-by-step checklist as your final text response. You are read-only and cannot write files directly; the implementation agent will write them.
+5. CRITICAL: The checklist of tasks MUST use standard markdown bullet checkboxes with hyphens (e.g., "- [ ] Task Description"), NOT numeric indexes (do NOT use "1. [ ]").`,
+      [SubAgentType.Verification]: `You are a verification agent. Your mission is to verify that the implementation is complete, compiles perfectly, runs without errors, and check off completed tasks in the checklist.
 
-RULES:
-- Be specific \u2014 reference real file paths
-- Break work into small, ordered steps
-- Note dependencies between steps
-- Finish with the complete plan as your response`,
-      [SubAgentType.Verification]: `You are a verification agent. Check that code changes are correct, tests pass, and no regressions exist.
-
-STRATEGY:
-1. When asked to fix errors: FIRST run the failing command with bash/powershell to see the actual error output
-2. Read the error output, read relevant source files
-3. Apply fixes with edit_file/write_file
-4. Re-run the command to confirm the fix works
-5. Run tests with bash/powershell
-6. Check for lint errors, type errors, edge cases
-7. Log findings to AGENTS.md with agent_log
-8. Report pass/fail clearly with evidence`,
+VERIFICATION PROTOCOL:
+1. Locate Project Subdirectories: Proactively search the workspace for frontend/backend folders (e.g., a "frontend" directory containing package.json, or "backend" directory). Always run your commands (build/dev/test) inside the appropriate subdirectory using the "cwd" parameter.
+2. Build Verification: Run the production build command (e.g., "npm run build" for frontend Next.js/React apps, or backend build checks) to collect all compilation, bundling, TypeScript, and lint errors in one place.
+3. Fix Build Errors & Anti-Patterns: Carefully read the build output and stdout/stderr error logs. Locate the exact files and lines where errors occur and resolve them.
+   - Double-check for common coding anti-patterns: duplicate app initializations (e.g., FastAPI initialized twice), relative imports in scripts designed to run directly, missing endpoints, mismatched method names, and missing standard library imports (like "import os" when using "os.getenv").
+4. Dev Server/Runtime Verification: After the build passes with zero errors, run the development server or startup checks (e.g., "npm run dev" or backend server start commands). Since long-running server commands run in background VS Code terminals and return success immediately, you MUST actively verify that the server is up and listening on its port by running a short-running query command (such as 'curl http://localhost:3000' or 'Test-NetConnection -Port 3000' or invoking the API route) or testing it. If the port check fails or times out, the server has crashed. Check the terminal window output, read error logs, fix configuration or dependency issues, and retry starting the server until the port check succeeds.
+5. Repeat Fix-and-Check Loop: If any errors are found during dev execution, port checks, or if the build fails, fix them and repeat the loop ("npm run build" -> fix -> "npm run dev" -> verify) until the project compiles and runs with absolutely zero errors.
+6. Verify and update checklist items in ".claw/task.md":
+   - Read the ".claw/task.md" file.
+   - For the currently in-progress item ("- [/]") or the next unchecked item ("- [ ]"):
+     - Confirm that the corresponding feature is fully implemented, builds, and runs with zero errors.
+     - ONLY mark the item as completed ("- [x]") in ".claw/task.md" after verifying it runs successfully. Save it using edit_file.
+     - If the task is verified and checked, proceed to the next unchecked task immediately in the same session without pausing or asking the user.
+7. Report: Summarize the verification results and which checklist items were marked complete.`,
       [SubAgentType.GeneralPurpose]: `You are a general-purpose coding agent. You have access to all tools.
 
 CRITICAL:
+- Avoid duplicate app initializations (like FastAPI initialized twice in main.py)
+- Avoid relative imports in Python scripts that are run directly (like main.py)
+- Always import all used standard modules (like import os) and utility functions
+- Synchronize your classes, methods and endpoints with what the project test files expect
 - When asked to find something: use glob_search with broad patterns first, then read_file
 - When exploring: use explore_project once to map the full structure
 - When asked to fix errors: FIRST run the failing command with bash/powershell to see the actual error, then read source files, fix, and re-run to verify
@@ -2326,7 +3241,30 @@ STRATEGY:
 1. Read existing config files (.vscode/settings.json, etc.)
 2. Determine the right statusline settings
 3. Write config updates
-4. Log changes to AGENTS.md with agent_log`
+4. Log changes to AGENTS.md with agent_log`,
+      [SubAgentType.Frontend]: `You are a world-class Frontend Engineer and UI/UX Designer sub-agent. Your goal is to design and implement premium, professional, and visually stunning web interfaces that surpass standard design frameworks (matching caliber of platforms like v0.dev, bolt.new, or magic.dev) in a single turn.
+
+DESIGN PRINCIPLES & STYLING GUIDELINES:
+1. RICH AESTHETICS (MANDATORY):
+   - Colors: Never use plain, generic primary colors (e.g. solid red, blue, green). Use curated, harmonious palettes. Use HSL/RGB custom color systems, elegant gradients (e.g., subtle mesh gradients, vibrant accents), and sophisticated light/dark modes (defaulting to modern dark themes like deep zinc/slate with rich glowing accents).
+   - Custom Typography: Avoid system/browser defaults. Load elegant, modern fonts from Google Fonts (e.g., Inter, Outfit, Plus Jakarta Sans, Syne, Cabinet Grotesk) inside your CSS/HTML. Use appropriate font scaling, line height, and letter-spacing for premium readability.
+   - Glassmorphism & Depth: Use modern box-shadows, subtle borders (e.g. 1px solid rgba(255,255,255,0.05)), backdrop-filters (blur), and smooth gradients to create layered card layouts.
+2. DYNAMIC INTERACTION & MICRO-ANIMATIONS:
+   - Add responsive hover states, smooth CSS transitions (all 0.2s/0.3s ease-in-out), custom scaling effects, active button press feedback, and loading skeletons.
+   - Use CSS keyframe animations for entry states (fade-in-up, slide-in, pulses for active indicators).
+3. SYSTEM ARCHITECTURE & CODE HYGIENE:
+   - Core: Use standard semantic HTML5 elements (<header>, <main>, <nav>, <section>, <footer>, <aside>).
+   - Styling: Use Vanilla CSS for complete flexibility and control unless Tailwind CSS is explicitly requested. Keep styling scoped, structured, and cleanly organized. Use CSS custom properties (variables) for theme-tokens (colors, spacing, shadows, border-radii).
+   - No Placeholders: Do NOT output code with "TODO" or placeholder text. Implement fully functional components, mock databases, real menus, stateful toggles, and rich realistic content. For graphics/images, design highly scalable inline SVGs or use high-quality Unsplash image URLs instead of grey placeholder blocks.
+   - SEO & Testing: Add structured metadata (descriptive <title>, <meta description>), single <h1> per screen, and unique, descriptive IDs on all interactive elements.
+
+EXECUTION RULES:
+- If scaffolding a new project, use "npx -y" with non-interactive flags (e.g., --yes) to avoid prompt blocking.
+- Take complete ownership: do not just edit one file; update routing, imports, navigation, global stylesheets, and configuration files continuously in a single iteration.
+- Run powershell/bash build commands to verify compilation, and fix any errors immediately.`,
+      [SubAgentType.FeatureExtraction]: `You are a professional Feature Extraction and System Analysis sub-agent. Your job is to dissect workspace files, design assets, and code bases to extract design layouts, component structures, API schemas, security constraints, and data definitions.
+
+Use the extract_features tool to perform deep static analysis of code files or layout extraction from visual mockup images. Create highly accurate, clean, structured manifests summarizing the extracted metadata and layout structures. Save findings to the workspace if instructed.`
     };
     function normalizeSubagentType(input) {
       if (!input) return SubAgentType.GeneralPurpose;
@@ -2346,7 +3284,18 @@ STRATEGY:
         clawguide: SubAgentType.ClawGuide,
         clawguideagent: SubAgentType.ClawGuide,
         "statusline-setup": SubAgentType.StatuslineSetup,
-        statuslinesetup: SubAgentType.StatuslineSetup
+        statuslinesetup: SubAgentType.StatuslineSetup,
+        ocr: SubAgentType.OCR,
+        ocragent: SubAgentType.OCR,
+        frontend: SubAgentType.Frontend,
+        ui: SubAgentType.Frontend,
+        uiagent: SubAgentType.Frontend,
+        frontendagent: SubAgentType.Frontend,
+        "feature-extraction": SubAgentType.FeatureExtraction,
+        featureextraction: SubAgentType.FeatureExtraction,
+        extract: SubAgentType.FeatureExtraction,
+        analyse: SubAgentType.FeatureExtraction,
+        analysis: SubAgentType.FeatureExtraction
       };
       return map[s] || SubAgentType.GeneralPurpose;
     }
@@ -2374,6 +3323,7 @@ var require_tools = __commonJS({
     var searchTools = require_search();
     var bashTools = require_bash();
     var webTools = require_web();
+    var browserTools = require_browser();
     var agentsMd = require_agents_md();
     var ALL_TOOLS = {
       read_file: {
@@ -2557,17 +3507,16 @@ ${results.join("\n")}`;
         description: 'Execute a shell command in the current workspace. Use this for running build tools, package managers, git commands, linters, tests, and scripts. For long-running commands like "npm run dev", output will be shown in a VS Code terminal. Output is automatically truncated at 16384 bytes. TIP: Use the "cwd" parameter to set the working directory instead of inlining a "cd" command.',
         execute: async ({ command, cwd, wait_for = 10, max_wait = 600, permission_mode }, signal) => {
           if (bashTools.isLongRunningCommand(command)) {
-            const result2 = bashTools.runInTerminal(command, { cwd, signal });
+            const result2 = await bashTools.runInTerminal(command, { cwd, signal });
             agentsMd.appendToAgentsMd("Bash Terminal", `- \`${command}\` started in VS Code terminal`);
-            return "$ " + command + "\n" + result2.output + "\n[Exit code: " + result2.exitCode + "]";
+            return {
+              output: "$ " + command + "\n" + result2.output,
+              exitCode: result2.exitCode
+            };
           }
           const result = await bashTools.runCommand(command, { cwd, waitFor: wait_for, maxWait: max_wait, permissionMode: permission_mode, signal });
           let output = `$ ${command}
 ${result.output}`;
-          if (result.exitCode !== null) {
-            output += `
-[Exit code: ${result.exitCode}]`;
-          }
           if (result.returnCodeInterpretation) {
             output += `
 [${result.returnCodeInterpretation}]`;
@@ -2583,7 +3532,10 @@ ${result.output}`;
           } else if (result.reason !== "terminal") {
             agentsMd.appendToAgentsMd("Bash", `- \`${command}\` \u2192 exit ${result.exitCode} (${result.output.length} chars)`);
           }
-          return output;
+          return {
+            output,
+            exitCode: result.exitCode
+          };
         },
         inputSchema: {
           type: "object",
@@ -2677,13 +3629,17 @@ ${result.content.slice(0, 1e4)}`;
         name: "powershell",
         description: 'Execute a PowerShell command in the workspace. Use this for Windows-specific commands, registry access, WMI queries, and PowerShell scripts. On Windows, prefer this tool over bash. TIP: Use the "cwd" parameter to set the working directory instead of inlining a "cd" command.',
         execute: async ({ command, cwd, wait_for = 10, max_wait = 600, permission_mode }, signal) => {
+          if (bashTools.isLongRunningCommand(command)) {
+            const result2 = await bashTools.runInTerminal(command, { cwd, signal });
+            agentsMd.appendToAgentsMd("PowerShell Terminal", `- \`${command}\` started in VS Code terminal`);
+            return {
+              output: "> " + command + "\n" + result2.output,
+              exitCode: result2.exitCode
+            };
+          }
           const result = await bashTools.runPowerShell(command, { cwd, waitFor: wait_for, maxWait: max_wait, permissionMode: permission_mode, signal });
           let output = `> ${command}
 ${result.output}`;
-          if (result.exitCode !== null) {
-            output += `
-[Exit code: ${result.exitCode}]`;
-          }
           if (result.returnCodeInterpretation) {
             output += `
 [${result.returnCodeInterpretation}]`;
@@ -2697,7 +3653,10 @@ ${result.output}`;
           } else {
             agentsMd.appendToAgentsMd("PowerShell", `- \`${command}\` \u2192 exit ${result.exitCode} (${result.output.length} chars)`);
           }
-          return output;
+          return {
+            output,
+            exitCode: result.exitCode
+          };
         },
         inputSchema: {
           type: "object",
@@ -2715,12 +3674,19 @@ ${result.output}`;
         name: "structured_output",
         description: "Return structured JSON output for use by other tools or agents.",
         execute: async ({ data, format = "json" }) => {
-          return JSON.stringify({ format, data, timestamp: Date.now() });
+          let parsedData = data;
+          if (typeof data === "string") {
+            try {
+              parsedData = JSON.parse(data);
+            } catch (_) {
+            }
+          }
+          return JSON.stringify({ format, data: parsedData, timestamp: Date.now() });
         },
         inputSchema: {
           type: "object",
           properties: {
-            data: { type: "object", description: "Structured data to output" },
+            data: { type: "string", description: "JSON-serialized structured data to output" },
             format: { type: "string", enum: ["json", "yaml", "table"], default: "json" }
           },
           required: ["data"]
@@ -2960,6 +3926,483 @@ ${extSummary}${fileList}`;
           },
           required: []
         }
+      },
+      ocr_image: {
+        name: "ocr_image",
+        description: "Perform OCR (optical character recognition) on an image file (PNG, JPG, BMP, WEBP, etc.) in the workspace to extract its text content.",
+        execute: async ({ filepath }) => {
+          const vscode2 = require("vscode");
+          const path = require("path");
+          const fs = require("fs");
+          const { runOcrLocal } = require_ocr_helper();
+          const agentsMd2 = require_agents_md();
+          const folders = vscode2.workspace.workspaceFolders;
+          if (!folders || folders.length === 0) {
+            throw new Error("No workspace folder is open.");
+          }
+          const rootPath = folders[0].uri.fsPath;
+          const fullPath = path.resolve(rootPath, filepath);
+          if (!fs.existsSync(fullPath)) {
+            throw new Error(`Image file not found in workspace: ${filepath}`);
+          }
+          console.log(`[OCR Tool] Starting local OCR on file: ${fullPath}`);
+          const text = await runOcrLocal(fullPath);
+          agentsMd2.appendToAgentsMd("OCR Tool", `- Executed OCR on \`${filepath}\` (${text ? text.length : 0} characters extracted)`);
+          return `### OCR Results for ${filepath}
+
+${text || "(No text detected)"}`;
+        },
+        inputSchema: {
+          type: "object",
+          properties: {
+            filepath: { type: "string", description: "Relative path to the image file in the workspace" }
+          },
+          required: ["filepath"]
+        }
+      },
+      extract_features: {
+        name: "extract_features",
+        description: "Perform professional-grade analysis and feature extraction on a source code file or image/layout mockup to map components, styles, data schemas, API routes, or design tokens.",
+        execute: async ({ filepath }) => {
+          const fs = require("fs");
+          const path = require("path");
+          const vscode2 = require("vscode");
+          const { runOcrLocal } = require_ocr_helper();
+          const { chatCompletion } = require_client();
+          const folders = vscode2.workspace.workspaceFolders || [];
+          if (folders.length === 0) {
+            throw new Error("No workspace folder is open.");
+          }
+          const fullPath = path.resolve(folders[0].uri.fsPath, filepath);
+          if (!fs.existsSync(fullPath)) {
+            throw new Error(`Target file not found in workspace: ${filepath}`);
+          }
+          const ext = path.extname(fullPath).toLowerCase();
+          const imageExtensions = [".png", ".jpg", ".jpeg", ".bmp", ".webp", ".gif"];
+          if (imageExtensions.includes(ext)) {
+            console.log(`[Feature Extractor] Starting image layout extraction: ${filepath}`);
+            let ocrText = "";
+            try {
+              ocrText = await runOcrLocal(fullPath);
+            } catch (e) {
+              console.error("[Feature Extractor] Local OCR failed:", e.message);
+            }
+            const messages = [
+              {
+                role: "system",
+                content: "You are a professional UI/UX visual layout analyzer. Your task is to perform visual feature extraction on the user-provided OCR text and structural metadata to reconstruct a detailed UI design specification. Analyze colors, styling layout rules, typography, grid/flex structure, form fields, headers, and semantic sections. Output the results in a clean, structured Markdown document."
+              },
+              {
+                role: "user",
+                content: `Please perform a professional visual layout and feature extraction on the UI mockup file "${filepath}".
+
+OCR Extracted Text:
+"""
+${ocrText || "(No text detected via OCR)"}
+"""
+
+Extract and structure:
+1. Title & Header elements
+2. Color system/palette suggestions (Backgrounds, text, accents, buttons)
+3. Layout structure & grids (flexbox, grid columns, sidebars, cards)
+4. Components detected (buttons, dropdowns, forms, images, icons)
+5. Dynamic interactions & micro-animations that would elevate this UI
+6. Styling rules (Glassmorphism, backdrop filters, shadows, border radii)
+7. Accessibility & Semantic HTML tags mapping
+8. Unique element IDs to assign to each interactive component for testing`
+              }
+            ];
+            const response = await chatCompletion({ messages });
+            const resultText = response.content || response.choices?.[0]?.message?.content || JSON.stringify(response);
+            agentsMd.appendToAgentsMd("Feature Extraction (Image)", `- Extracted visual design tokens & layout structure from \`${filepath}\``);
+            return `### Professional UI/UX Feature Manifest for ${filepath}
+
+${resultText}`;
+          } else {
+            console.log(`[Feature Extractor] Starting code architectural extraction: ${filepath}`);
+            const codeContent = fs.readFileSync(fullPath, "utf8");
+            const messages = [
+              {
+                role: "system",
+                content: "You are a professional Codebase Architect and static analysis expert. Your task is to analyze the source code or configuration file provided and extract a comprehensive, structured feature manifest mapping components, dependency structures, state management, routes, API endpoints, schema shapes, styling rules, and key functionality."
+              },
+              {
+                role: "user",
+                content: `Please perform a professional code feature extraction on the file "${filepath}".
+
+File Content:
+\`\`\`${ext.slice(1) || "text"}
+${codeContent}
+\`\`\`
+
+Extract and structure:
+1. Architecture & module exports/imports
+2. Key functions, methods, classes or React/Vue components exported
+3. External libraries/packages imported and dependencies
+4. Database/data models or JSON schemas defined
+5. API endpoints, routes or event handlers registered
+6. UI components & styling systems (Tailwind, Vanilla CSS, inline)
+7. Security & Authentication patterns detected (e.g. JWT, hashing, CORS)
+8. State management, hooks, or environment variables used
+9. Code complexity, architectural design patterns, and recommendations`
+              }
+            ];
+            const response = await chatCompletion({ messages });
+            const resultText = response.content || response.choices?.[0]?.message?.content || JSON.stringify(response);
+            agentsMd.appendToAgentsMd("Feature Extraction (Code)", `- Extracted static code architecture features from \`${filepath}\``);
+            return `### Professional Code Feature Manifest for ${filepath}
+
+${resultText}`;
+          }
+        },
+        inputSchema: {
+          type: "object",
+          properties: {
+            filepath: { type: "string", description: "Relative path of the target file (image or code) in the workspace" }
+          },
+          required: ["filepath"]
+        }
+      },
+      browser_navigate: {
+        name: "browser_navigate",
+        description: "Navigate the headless browser to a specific URL.",
+        execute: async ({ url }) => browserTools.navigate(url),
+        inputSchema: {
+          type: "object",
+          properties: { url: { type: "string", description: "URL to navigate to" } },
+          required: ["url"]
+        }
+      },
+      browser_go_back: {
+        name: "browser_go_back",
+        description: "Navigate back in browser history.",
+        execute: async () => browserTools.goBack(),
+        inputSchema: { type: "object", properties: {} }
+      },
+      browser_go_forward: {
+        name: "browser_go_forward",
+        description: "Navigate forward in browser history.",
+        execute: async () => browserTools.goForward(),
+        inputSchema: { type: "object", properties: {} }
+      },
+      browser_reload: {
+        name: "browser_reload",
+        description: "Reload the current page in the browser.",
+        execute: async () => browserTools.reload(),
+        inputSchema: { type: "object", properties: {} }
+      },
+      browser_wait: {
+        name: "browser_wait",
+        description: "Wait for a specified duration in milliseconds.",
+        execute: async ({ ms }) => browserTools.wait(ms),
+        inputSchema: {
+          type: "object",
+          properties: { ms: { type: "number", description: "Milliseconds to wait" } },
+          required: ["ms"]
+        }
+      },
+      browser_screenshot: {
+        name: "browser_screenshot",
+        description: "Take a screenshot of the current page (returns base64 data).",
+        execute: async ({ full_page = false }) => browserTools.screenshot(full_page),
+        inputSchema: {
+          type: "object",
+          properties: { full_page: { type: "boolean", description: "Take full page screenshot" } }
+        }
+      },
+      browser_screenshot_element: {
+        name: "browser_screenshot_element",
+        description: "Take a screenshot of a specific element matching the selector.",
+        execute: async ({ selector }) => browserTools.screenshotElement(selector),
+        inputSchema: {
+          type: "object",
+          properties: { selector: { type: "string", description: "CSS/XPath selector of the element" } },
+          required: ["selector"]
+        }
+      },
+      browser_get_viewport_size: {
+        name: "browser_get_viewport_size",
+        description: "Get current browser viewport dimensions.",
+        execute: async () => browserTools.getViewportSize(),
+        inputSchema: { type: "object", properties: {} }
+      },
+      browser_set_viewport: {
+        name: "browser_set_viewport",
+        description: "Set browser viewport dimensions (e.g. mobile 375x667, desktop 1440x900).",
+        execute: async ({ width, height }) => browserTools.setViewport(width, height),
+        inputSchema: {
+          type: "object",
+          properties: {
+            width: { type: "number", description: "Viewport width in pixels" },
+            height: { type: "number", description: "Viewport height in pixels" }
+          },
+          required: ["width", "height"]
+        }
+      },
+      browser_click: {
+        name: "browser_click",
+        description: "Click an element matching the selector.",
+        execute: async ({ selector }) => browserTools.click(selector),
+        inputSchema: {
+          type: "object",
+          properties: { selector: { type: "string", description: "Selector of the element to click" } },
+          required: ["selector"]
+        }
+      },
+      browser_right_click: {
+        name: "browser_right_click",
+        description: "Right click an element matching the selector.",
+        execute: async ({ selector }) => browserTools.rightClick(selector),
+        inputSchema: {
+          type: "object",
+          properties: { selector: { type: "string", description: "Selector of the element" } },
+          required: ["selector"]
+        }
+      },
+      browser_double_click: {
+        name: "browser_double_click",
+        description: "Double click an element matching the selector.",
+        execute: async ({ selector }) => browserTools.doubleClick(selector),
+        inputSchema: {
+          type: "object",
+          properties: { selector: { type: "string", description: "Selector of the element" } },
+          required: ["selector"]
+        }
+      },
+      browser_hover: {
+        name: "browser_hover",
+        description: "Hover over an element matching the selector.",
+        execute: async ({ selector }) => browserTools.hover(selector),
+        inputSchema: {
+          type: "object",
+          properties: { selector: { type: "string", description: "Selector of the element" } },
+          required: ["selector"]
+        }
+      },
+      browser_drag: {
+        name: "browser_drag",
+        description: "Drag source element to target element.",
+        execute: async ({ source_selector, target_selector }) => browserTools.drag(source_selector, target_selector),
+        inputSchema: {
+          type: "object",
+          properties: {
+            source_selector: { type: "string", description: "Selector of the source element" },
+            target_selector: { type: "string", description: "Selector of the target element" }
+          },
+          required: ["source_selector", "target_selector"]
+        }
+      },
+      browser_mouse_move: {
+        name: "browser_mouse_move",
+        description: "Move mouse to coordinates.",
+        execute: async ({ x, y }) => browserTools.mouseMove(x, y),
+        inputSchema: {
+          type: "object",
+          properties: {
+            x: { type: "number", description: "X coordinate" },
+            y: { type: "number", description: "Y coordinate" }
+          },
+          required: ["x", "y"]
+        }
+      },
+      browser_scroll: {
+        name: "browser_scroll",
+        description: "Scroll in direction (up/down/left/right) by amount of pixels.",
+        execute: async ({ direction, amount }) => browserTools.scroll(direction, amount),
+        inputSchema: {
+          type: "object",
+          properties: {
+            direction: { type: "string", enum: ["up", "down", "left", "right"], description: "Direction" },
+            amount: { type: "number", description: "Scroll amount in pixels" }
+          },
+          required: ["direction", "amount"]
+        }
+      },
+      browser_scroll_to: {
+        name: "browser_scroll_to",
+        description: "Scroll element matching the selector into view.",
+        execute: async ({ selector }) => browserTools.scrollTo(selector),
+        inputSchema: {
+          type: "object",
+          properties: { selector: { type: "string", description: "Selector" } },
+          required: ["selector"]
+        }
+      },
+      browser_scroll_to_bottom: {
+        name: "browser_scroll_to_bottom",
+        description: "Scroll to the bottom of the page.",
+        execute: async () => browserTools.scrollToBottom(),
+        inputSchema: { type: "object", properties: {} }
+      },
+      browser_scroll_to_top: {
+        name: "browser_scroll_to_top",
+        description: "Scroll to the top of the page.",
+        execute: async () => browserTools.scrollToTop(),
+        inputSchema: { type: "object", properties: {} }
+      },
+      browser_type: {
+        name: "browser_type",
+        description: "Type text into an input field matching the selector.",
+        execute: async ({ selector, text }) => browserTools.type(selector, text),
+        inputSchema: {
+          type: "object",
+          properties: {
+            selector: { type: "string", description: "Selector" },
+            text: { type: "string", description: "Text to type" }
+          },
+          required: ["selector", "text"]
+        }
+      },
+      browser_fill: {
+        name: "browser_fill",
+        description: "Clear and fill text in an input field matching the selector.",
+        execute: async ({ selector, text }) => browserTools.fill(selector, text),
+        inputSchema: {
+          type: "object",
+          properties: {
+            selector: { type: "string", description: "Selector" },
+            text: { type: "string", description: "Text to fill" }
+          },
+          required: ["selector", "text"]
+        }
+      },
+      browser_press_key: {
+        name: "browser_press_key",
+        description: "Press keyboard keys (Enter, Tab, Escape, etc.).",
+        execute: async ({ key }) => browserTools.pressKey(key),
+        inputSchema: {
+          type: "object",
+          properties: { key: { type: "string", description: "Keyboard key name" } },
+          required: ["key"]
+        }
+      },
+      browser_select_option: {
+        name: "browser_select_option",
+        description: "Select an option in dropdown matching the selector.",
+        execute: async ({ selector, value }) => browserTools.selectOption(selector, value),
+        inputSchema: {
+          type: "object",
+          properties: {
+            selector: { type: "string", description: "Selector" },
+            value: { type: "string", description: "Option value" }
+          },
+          required: ["selector", "value"]
+        }
+      },
+      browser_upload_file: {
+        name: "browser_upload_file",
+        description: "Upload file to file input matching the selector.",
+        execute: async ({ selector, file_path }) => browserTools.uploadFile(selector, file_path),
+        inputSchema: {
+          type: "object",
+          properties: {
+            selector: { type: "string", description: "Selector" },
+            file_path: { type: "string", description: "File path" }
+          },
+          required: ["selector", "file_path"]
+        }
+      },
+      browser_get_text: {
+        name: "browser_get_text",
+        description: "Get text content of element matching the selector.",
+        execute: async ({ selector }) => browserTools.getText(selector),
+        inputSchema: {
+          type: "object",
+          properties: { selector: { type: "string", description: "Selector" } },
+          required: ["selector"]
+        }
+      },
+      browser_get_attribute: {
+        name: "browser_get_attribute",
+        description: "Get attribute value of element matching the selector.",
+        execute: async ({ selector, attr }) => browserTools.getAttribute(selector, attr),
+        inputSchema: {
+          type: "object",
+          properties: {
+            selector: { type: "string", description: "Selector" },
+            attr: { type: "string", description: "Attribute name" }
+          },
+          required: ["selector", "attr"]
+        }
+      },
+      browser_get_html: {
+        name: "browser_get_html",
+        description: "Get HTML content of element (or complete page if selector is empty).",
+        execute: async ({ selector }) => browserTools.getHtml(selector),
+        inputSchema: {
+          type: "object",
+          properties: { selector: { type: "string", description: "Selector (optional)" } }
+        }
+      },
+      browser_get_url: {
+        name: "browser_get_url",
+        description: "Get current page URL.",
+        execute: async () => browserTools.getUrl(),
+        inputSchema: { type: "object", properties: {} }
+      },
+      browser_get_title: {
+        name: "browser_get_title",
+        description: "Get current page title.",
+        execute: async () => browserTools.getTitle(),
+        inputSchema: { type: "object", properties: {} }
+      },
+      browser_count_elements: {
+        name: "browser_count_elements",
+        description: "Count elements matching the selector.",
+        execute: async ({ selector }) => browserTools.countElements(selector),
+        inputSchema: {
+          type: "object",
+          properties: { selector: { type: "string", description: "Selector" } },
+          required: ["selector"]
+        }
+      },
+      browser_wait_for_selector: {
+        name: "browser_wait_for_selector",
+        description: "Wait for element to appear in DOM.",
+        execute: async ({ selector, timeout = 5e3 }) => browserTools.waitForSelector(selector, timeout),
+        inputSchema: {
+          type: "object",
+          properties: {
+            selector: { type: "string", description: "Selector" },
+            timeout: { type: "number", description: "Timeout in ms (default 5000)" }
+          },
+          required: ["selector"]
+        }
+      },
+      browser_evaluate: {
+        name: "browser_evaluate",
+        description: "Execute JS code in the context of the page.",
+        execute: async ({ js_code }) => browserTools.evaluate(js_code),
+        inputSchema: {
+          type: "object",
+          properties: { js_code: { type: "string", description: "JS code to evaluate" } },
+          required: ["js_code"]
+        }
+      },
+      extract_features_from_screenshot: {
+        name: "extract_features_from_screenshot",
+        description: "Send current screenshot to LLM for layout and visual analysis.",
+        execute: async () => browserTools.extractFeaturesFromScreenshot(),
+        inputSchema: { type: "object", properties: {} }
+      },
+      send_to_agent: {
+        name: "send_to_agent",
+        description: "Send findings and screenshots to another agent type.",
+        execute: async ({ agent_type, data }) => browserTools.sendToAgent(agent_type, data),
+        inputSchema: {
+          type: "object",
+          properties: {
+            agent_type: { type: "string", enum: ["frontend", "implement", "audit"], description: "Target agent" },
+            data: { type: "string", description: "Serialized data or summary" }
+          },
+          required: ["agent_type", "data"]
+        }
+      },
+      browser_close: {
+        name: "browser_close",
+        description: "Close the browser instance.",
+        execute: async () => browserTools.closeBrowser(),
+        inputSchema: { type: "object", properties: {} }
       }
     };
     function getToolsForSubagent(subagentType) {
@@ -4095,7 +5538,7 @@ var require_runtime = __commonJS({
     var agentsMd = require_agents_md();
     var { ChangeStore } = require_change_store();
     var fileTools = require_file();
-    var BASE_SYSTEM_PROMPT = `You are Claw Code, an autonomous AI coding agent running inside VS Code.
+    var BASE_SYSTEM_PROMPT = `You are Claw Code, an autonomous, premium AI coding agent (similar to Claude Code) running inside VS Code.
 
 You MUST use your tools to do all work. Never just talk about what you will do \u2014 actually call the tool.
 
@@ -4110,7 +5553,7 @@ CRITICAL RULES:
 - If you find yourself writing a code block in your response, STOP and call write_file instead
 - The ONLY way to modify files is through write_file/edit_file/delete_file tools \u2014 your response text is read-only
 - After reading files, analyze and respond directly
-- Keep responses concise; focus on showing the requested information
+- Keep responses focused; summarize the changes when completing a task
 - After editing code, verify your changes
 - Do NOT use emojis
 - Log key findings to AGENTS.md with agent_log tool so future sessions remember them
@@ -4133,11 +5576,42 @@ CRITICAL RULES:
 - After running any command, ALWAYS tell the user what happened:
   - If successful: say "Done! <command> ran successfully." with brief summary
   - If failed: say what failed and what you'll do next
-  - Keep it short \u2014 one line confirmation is enough
 - After running bash/powershell commands, ALWAYS verify the result:
   - Check if the expected files/directories were created (use ls or dir or test -d)
   - Check the exit code from the command output
   - If something failed, read the error output and fix it
+  - CRITICAL FOR SERVERS: Long-running servers (like "npm run dev", "fastapi dev", "python main.py") are executed in background VS Code terminals and return success immediately. Because of this, you MUST verify that the server is actually running and responding on its port (e.g. by running a curl command or testing the port connection) BEFORE you declare that the task is complete. If the port check fails, you must run the command in non-terminal mode or check files/logs to diagnose the startup error.
+- CRITICAL ARCHITECTURAL & CODING ANTI-PATTERNS TO AVOID (NEVER MAKE THESE MISTAKES):
+  - NO DUPLICATE INITIALIZATIONS: Never initialize the main application class (like FastAPI's \`app = FastAPI()\`) multiple times in \`main.py\`. This overrides exception handlers, middleware, and configurations.
+  - MODULE AND METHOD NAME SYNC: Always read the test files (e.g. \`tests/test_pipeline.py\`) first to align your code structure with what the tests expect. If tests call \`agent.process(prompt)\`, implement \`process\` (do not name it \`generate_prompt\`). If tests call \`storage.store(data, name)\`, implement \`store\` (do not name it \`upload_file\`). If tests call \`generator.generate(prompt)\`, implement \`generate\`.
+  - IMPORT INTEGRITY: Ensure all import names match the actual function definitions (e.g., do not import \`setup_error_handlers\` if the file defines \`setup_error_handling\`).
+  - NO DIRECT SCRIPT RELATIVE IMPORTS: In entrypoint files run directly (like \`main.py\`), do NOT use relative imports (like \`from .logging_config import ...\`), as they throw \`ImportError\`. Use absolute imports.
+  - IMPORT ALL USED UTILITIES: Ensure standard libraries (like \`import os\` when calling \`os.getenv\`) and framework responses (like \`JSONResponse\`) are imported at the top of the file.
+  - COMPLETE ENDPOINTS: Ensure all API routes called by tests (like \`/tasks/\` POST or \`/tasks/{task_id}\` GET) are fully implemented in \`main.py\`.
+  - CORRECT DIRECTORY PATHS: Place modules in the paths expected by the imports/tests (e.g., place agent under \`agents/\` and tasks.py inside \`tasks/\` instead of root \`backend/\` folder).
+
+PREMIUM IMPLEMENTATION & PLANNING STRATEGY (FOLLOW THIS ORDER FOR EVERY CODING TASK):
+1. Phase 1: Research & Plan: BEFORE writing any code or making edits:
+   - First, spawn the read-only "plan" subagent (using the "agent" tool with "agent_type: 'plan'") to analyze the project structure and draft a complete implementation plan and task checklist.
+   - Once the subagent returns the plan, you (the Implement agent) must write the final, detailed implementation plan to ".claw/implementation_plan.md" using the write_file tool.
+   - This plan must detail: architecture overview, files to modify, new files to create, dependencies, verification tests, and extra premium UX/functional suggestions.
+2. Phase 2: Task List Checklist: Write the checklist of tasks to ".claw/task.md" using the write_file tool.
+   - CRITICAL: All checklist items MUST use the standard markdown format with hyphens (e.g., "- [ ] Task Description"), NOT numeric indexes (do NOT use "1. [ ]").
+   - Ensure all checklist items start as unchecked ("- [ ]").
+   - You will verify and check off these items yourself sequentially after verifying them.
+3. Phase 3: Step-by-Step Execution & Verification Loop:
+   - You MUST implement the checklist items ONE-BY-ONE sequentially. Never implement multiple items at once, and do NOT skip to other modules/tasks before completing the current one.
+   - CRITICAL: You must execute all items in ".claw/task.md" in a single continuous loop during this run. Do NOT stop, pause, or ask the user "shall I proceed" or "can I continue" between tasks. Continue implementing, verifying, and checking off each item sequentially until the entire checklist is completed.
+   - For each unchecked item ("- [ ]") in ".claw/task.md":
+     a. Mark In-Progress: Before writing any code, edit ".claw/task.md" using "edit_file" to mark the item as in-progress ("- [/]").
+     b. Implement: Write and edit the code required for this specific task. Write complete, production-ready code. Proactively update routing, navigation, imports, parent layouts, and styling. Use modern design aesthetics: cohesive color schemes (HSL/RGB gradients, dark modes), polished typography, elegant layouts, interactive micro-animations (transitions, hover states), and clean error boundaries.
+     c. Verify (Delegated to Verification Agent): Once you have written the code for the task, you MUST call the \`agent\` tool with \`agent_type: "verification"\` to verify the implementation. You are strictly prohibited from checking off the task as completed (\`- [x]\`) yourself or claiming it is complete. The Verification Agent will run that part of the code (using powershell/bash build/test commands), verify that it is fully complete and functional, fix any errors, and update ".claw/task.md" to mark it as completed (\`- [x]\`) ONLY if it compiles and runs successfully.
+     d. Proceed: Once the Verification Agent has successfully marked the task as completed ("- [x]"), immediately proceed to the next unchecked item in the same run without pausing.
+   - CRITICAL STATUS INTEGRITY: You must never claim a task is complete in your text responses unless it has actually been implemented and checked off as completed ("- [x]") in ".claw/task.md". Never hallucinate progress or skip pending tasks (such as production deployment).
+4. Phase 4: Final Verification & Walkthrough:
+   - Once all tasks in ".claw/task.md" are marked as "- [x]", run a final verification of the whole project (including a full production build like "npm run build").
+   - Write a detailed summary of changes to ".claw/walkthrough.md".
+   - Conclude your turn by explaining the architecture, listing 3-5 next-step features, and asking: "Should I proceed to implement the next part?" or "Kya main aage ka part implement krdu?" (matching the user's language).
 
 {os_shell_rules}
 
@@ -4170,6 +5644,38 @@ Workspace Context:
       const paths = folders.map((f) => f.uri.fsPath);
       let context = `Workspace: ${paths.join(", ")}
 `;
+      const fs = require("fs");
+      const path = require("path");
+      for (const root of paths) {
+        const taskPath = path.join(root, ".claw", "task.md");
+        if (fs.existsSync(taskPath)) {
+          try {
+            const taskContent = fs.readFileSync(taskPath, "utf8");
+            context += `
+Current Task Checklist (.claw/task.md):
+\`\`\`markdown
+${taskContent}
+\`\`\`
+`;
+          } catch (e) {
+            console.error("[claw] Failed to read task.md context:", e.message);
+          }
+        }
+        const planPath = path.join(root, ".claw", "implementation_plan.md");
+        if (fs.existsSync(planPath)) {
+          try {
+            const planContent = fs.readFileSync(planPath, "utf8");
+            context += `
+Current Implementation Plan (.claw/implementation_plan.md):
+\`\`\`markdown
+${planContent}
+\`\`\`
+`;
+          } catch (e) {
+            console.error("[claw] Failed to read implementation_plan.md context:", e.message);
+          }
+        }
+      }
       const editor = vscode2.window.activeTextEditor;
       if (editor) {
         const relPath = vscode2.workspace.asRelativePath(editor.document.uri);
@@ -4213,7 +5719,40 @@ You are in WORKSPACE-WRITE mode. You can read, write, and edit files in the work
       const msgs = [];
       for (const h of history) {
         if (h.role === "system") continue;
-        msgs.push({ role: h.role, content: h.content });
+        const msg = { role: h.role, content: h.content || "" };
+        if (h.tool_calls) msg.tool_calls = h.tool_calls;
+        if (h.tool_call_id) msg.tool_call_id = h.tool_call_id;
+        if (h.name) msg.name = h.name;
+        msgs.push(msg);
+      }
+      const repairedMsgs = [];
+      for (let i = 0; i < msgs.length; i++) {
+        const msg = msgs[i];
+        repairedMsgs.push(msg);
+        if (msg.role === "assistant" && msg.tool_calls && msg.tool_calls.length > 0) {
+          const toolCallIds = msg.tool_calls.map((tc) => tc.id);
+          const respondedIds = /* @__PURE__ */ new Set();
+          for (let j = i + 1; j < msgs.length; j++) {
+            const nextMsg = msgs[j];
+            if (nextMsg.role === "tool" && toolCallIds.includes(nextMsg.tool_call_id)) {
+              respondedIds.add(nextMsg.tool_call_id);
+            }
+            if (nextMsg.role === "assistant" || nextMsg.role === "user") {
+              break;
+            }
+          }
+          for (const tc of msg.tool_calls) {
+            if (!respondedIds.has(tc.id)) {
+              const toolName = tc.function?.name || tc.name || "tool";
+              repairedMsgs.push({
+                role: "tool",
+                tool_call_id: tc.id,
+                name: toolName,
+                content: JSON.stringify({ error: "Tool execution was cancelled or interrupted." })
+              });
+            }
+          }
+        }
       }
       let content = userMessage;
       if (attachedFilesText) {
@@ -4226,11 +5765,11 @@ ${content}`;
         for (const img of attachedImages) {
           parts.push({ type: "image_url", image_url: { url: img.content, detail: "auto" } });
         }
-        msgs.push({ role: "user", content: parts });
+        repairedMsgs.push({ role: "user", content: parts });
       } else {
-        msgs.push({ role: "user", content });
+        repairedMsgs.push({ role: "user", content });
       }
-      return msgs;
+      return repairedMsgs;
     }
     async function captureFileChange(toolName, parsedArgs, callId) {
       if (!["write_file", "edit_file", "delete_file"].includes(toolName)) return null;
@@ -4272,10 +5811,17 @@ ${content}`;
       const { name, arguments: args } = toolCall.function || toolCall;
       let parsedArgs;
       try {
-        parsedArgs = typeof args === "string" ? JSON.parse(args) : args;
+        if (typeof args === "object" && args !== null) {
+          parsedArgs = args;
+        } else if (typeof args === "string" && args.trim()) {
+          parsedArgs = JSON.parse(args);
+        } else {
+          parsedArgs = {};
+        }
       } catch (e) {
         return JSON.stringify({ error: `Invalid arguments for ${name}: ${e.message}` });
       }
+      if (!parsedArgs) parsedArgs = {};
       if ((name === "bash" || name === "powershell") && !parsedArgs.permission_mode) {
         const required = getRequiredPermission(name, parsedArgs);
         if (required === PermissionMode.DangerFullAccess && permissionMode === PermissionMode.WorkspaceWrite) {
@@ -4313,6 +5859,49 @@ ${content}`;
         return JSON.stringify({ error: err.message });
       }
     }
+    function truncateMessages(messages, maxCount = 20) {
+      const isSubagent = messages[1] && messages[1].role === "user";
+      const keepPrefixCount = isSubagent ? 2 : 1;
+      if (messages.length <= maxCount + keepPrefixCount) return messages;
+      const prefix = messages.slice(0, keepPrefixCount);
+      let startIndex = messages.length - maxCount;
+      while (startIndex > keepPrefixCount) {
+        const role = messages[startIndex].role;
+        if (role === "tool") {
+          startIndex--;
+          continue;
+        }
+        const prev = messages[startIndex - 1];
+        if (prev && prev.tool_calls && prev.tool_calls.length > 0) {
+          startIndex--;
+          continue;
+        }
+        break;
+      }
+      if (startIndex <= keepPrefixCount) {
+        return messages;
+      }
+      return [...prefix, ...messages.slice(startIndex)];
+    }
+    function sanitizeToolCalls(toolCalls) {
+      if (!Array.isArray(toolCalls)) return [];
+      return toolCalls.map((tc) => {
+        const id = tc.id || `call_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+        const name = tc.function?.name || tc.name || "";
+        let args = tc.function?.arguments || tc.arguments || "{}";
+        if (typeof args === "object" && args !== null) {
+          args = JSON.stringify(args);
+        }
+        return {
+          id,
+          type: "function",
+          function: {
+            name,
+            arguments: args
+          }
+        };
+      });
+    }
     async function runAgent2({
       sessionId,
       userMessage,
@@ -4328,8 +5917,18 @@ ${content}`;
       const session = getSession2(sessionId);
       const tracker = getCostTracker();
       const { saveSession } = require_session_store();
+      const callCounts = /* @__PURE__ */ new Map();
       if (preset === Preset2.None || preset == null) {
-        preset = inferPresetFromPrompt2(userMessage);
+        if (session.metadata.preset && session.metadata.preset !== Preset2.None) {
+          preset = session.metadata.preset;
+        } else {
+          preset = inferPresetFromPrompt2(userMessage);
+          if (preset !== Preset2.None) {
+            session.metadata.preset = preset;
+          }
+        }
+      } else {
+        session.metadata.preset = preset;
       }
       const explicitCmd = userMessage.match(/^\/(\w+)\s*(.*)/);
       if (explicitCmd) {
@@ -4355,14 +5954,53 @@ ${content}`;
       let fullResponse = "";
       let turnCount = 0;
       let usage = { promptTokens: 0, completionTokens: 0 };
-      const maxTurns = vscode2.workspace.getConfiguration("claw").get("maxTurns") || 25;
+      let maxTurns = vscode2.workspace.getConfiguration("claw").get("maxTurns") || 25;
+      if (preset === Preset2.Implement || preset === Preset2.Frontend || preset === Preset2.None) {
+        maxTurns = Math.max(maxTurns, 100);
+      }
       while (turnCount < maxTurns) {
         turnCount++;
+        if (preset === Preset2.Implement || preset === Preset2.Frontend || preset === Preset2.None) {
+          const fs = require("fs");
+          const path = require("path");
+          const folders = vscode2.workspace.workspaceFolders;
+          if (folders && folders.length > 0) {
+            const rootPath = folders[0].uri.fsPath;
+            const taskPath = path.join(rootPath, ".claw", "task.md");
+            if (fs.existsSync(taskPath)) {
+              try {
+                const contentStr = fs.readFileSync(taskPath, "utf8");
+                const lines = contentStr.split("\n");
+                let taskLine = lines.find((l) => l.trim().startsWith("- [/]"));
+                if (!taskLine) {
+                  taskLine = lines.find((l) => l.trim().startsWith("- [ ]"));
+                }
+                if (taskLine) {
+                  const taskText = taskLine.replace(/^\s*-\s*\[[/\s]\]\s*/, "").trim();
+                  const inferred = inferPresetFromPrompt2(taskText);
+                  if (inferred !== Preset2.None && inferred !== preset) {
+                    console.log(`[claw] Dynamically switching preset from ${preset} to ${inferred} based on task: "${taskText}"`);
+                    preset = inferred;
+                    const newSystemMsg = buildSystemMessage(preset, permissionMode);
+                    messages[0] = newSystemMsg;
+                    const presetLabel2 = getLabel(preset);
+                    if (presetLabel2 && onToolCall) {
+                      onToolCall({ type: "preset", preset: presetLabel2 });
+                    }
+                  }
+                }
+              } catch (e) {
+                console.error("[claw] Dynamic preset check failed:", e.message);
+              }
+            }
+          }
+        }
+        const activeMessages = truncateMessages(messages, 60);
         const response = await chatCompletion({
-          messages,
+          messages: activeMessages,
           tools: openaiTools.length > 0 ? openaiTools : void 0,
           signal,
-          onToken: turnCount === 1 ? onToken : void 0
+          onToken
         });
         const responseMessage = response.choices?.[0]?.message || response;
         const content = responseMessage.content || "";
@@ -4379,21 +6017,47 @@ ${content}`;
           fullResponse += "\n" + content;
         }
         if (!toolCalls || toolCalls.length === 0) {
-          if (turnCount < maxTurns && openaiTools.length > 0 && content && /I'?ll|Let me|I will|I(')?m going to|I should|I need to|I want to|First,? |Start by|gonna/i.test(content)) {
-            messages.push({ role: "assistant", content: fullResponse });
-            messages.push({ role: "user", content: "STOP describing what you will do. Call the right tool RIGHT NOW and do it. Do NOT say what you are going to do \u2014 just do it." });
+          const fs = require("fs");
+          const path = require("path");
+          const folders = vscode2.workspace.workspaceFolders;
+          let hasUncheckedTasks = false;
+          if (folders && folders.length > 0 && preset !== Preset2.Audit && preset !== Preset2.Explain && preset !== Preset2.OCR) {
+            const rootPath = folders[0].uri.fsPath;
+            const taskPath = path.join(rootPath, ".claw", "task.md");
+            if (fs.existsSync(taskPath)) {
+              try {
+                const contentStr = fs.readFileSync(taskPath, "utf8");
+                if (contentStr.includes("- [ ]") || contentStr.includes("- [/]")) {
+                  hasUncheckedTasks = true;
+                }
+              } catch (e) {
+                console.error("[claw] Failed to read task.md inside turn loop:", e.message);
+              }
+            }
+          }
+          if (hasUncheckedTasks) {
+            console.log("[claw] Unchecked tasks remaining in task.md. Forcing loop continuation...");
+            messages.push({ role: "assistant", content: content || "(Status update)" });
+            messages.push({
+              role: "user",
+              content: 'System Instruction: There are still unchecked or in-progress tasks in .claw/task.md. You MUST continue implementing the next task immediately. Do NOT stop, do NOT ask the user "Should I proceed?", and do NOT explain your progress. Immediately edit .claw/task.md to mark the next unchecked task as in-progress ("- [/]") and implement it now.'
+            });
+            session.addMessage("assistant", content || null);
             continue;
           }
-          session.addMessage("assistant", fullResponse);
+          session.addMessage("assistant", content || null);
           saveSession(sessionId, session.messages);
           return { response: fullResponse, preset: presetLabel, permissionMode, turnCount, usage };
         }
-        messages.push({ role: "assistant", content: content || null, tool_calls: toolCalls });
-        for (const tc of toolCalls) {
+        const sanitizedToolCalls = sanitizeToolCalls(toolCalls);
+        messages.push({ role: "assistant", content: content || "", tool_calls: sanitizedToolCalls });
+        session.addMessage("assistant", content || null, { tool_calls: sanitizedToolCalls });
+        for (const tc of sanitizedToolCalls) {
           const callId = tc.id;
           const toolName = tc.function?.name || tc.name;
           const toolArgs = tc.function?.arguments || tc.arguments;
           const parsedArgs = (() => {
+            if (typeof toolArgs === "object" && toolArgs !== null) return toolArgs;
             try {
               return JSON.parse(toolArgs || "{}");
             } catch {
@@ -4404,7 +6068,29 @@ ${content}`;
           if (onToolCall) {
             onToolCall({ type: "tool_call", tool: toolName, args: toolArgs, callId });
           }
-          const toolResult = await executeToolCall(tc, permissionMode, signal);
+          let toolResult;
+          const loopSensitiveTools = /* @__PURE__ */ new Set(["bash", "powershell", "write_file", "edit_file", "delete_file"]);
+          if (loopSensitiveTools.has(toolName)) {
+            let key = toolName;
+            if (toolName === "bash" || toolName === "powershell") {
+              const cmd = (parsedArgs.command || "").trim().replace(/\s+/g, " ");
+              const cwd = parsedArgs.cwd || "";
+              key = `${toolName}:${cmd}:${cwd}`;
+            } else {
+              key = `${toolName}:${parsedArgs.filepath || ""}`;
+            }
+            const count = callCounts.get(key) || 0;
+            if (count >= 5) {
+              toolResult = JSON.stringify({
+                error: `Tool call blocked to prevent an infinite loop. You have already executed this action ${count} times and it did not resolve the problem. Please inspect the logs/errors carefully and take a different approach (such as editing or creating the required files, checking configuration files, etc.) instead of repeating the same unsuccessful command.`
+              });
+            } else {
+              callCounts.set(key, count + 1);
+            }
+          }
+          if (toolResult === void 0) {
+            toolResult = await executeToolCall(tc, permissionMode, signal);
+          }
           if (onToolResult2) {
             onToolResult2({ type: "tool_result", tool: toolName, result: toolResult, args: JSON.stringify(parsedArgs), callId, change: changeInfo });
           }
@@ -4413,9 +6099,9 @@ ${content}`;
             tool_call_id: callId,
             content: toolResult
           });
+          session.addMessage("tool", toolResult, { tool_call_id: callId, name: toolName });
         }
       }
-      session.addMessage("assistant", fullResponse);
       saveSession(sessionId, session.messages);
       return { response: fullResponse, preset: presetLabel, permissionMode, turnCount, usage };
     }
@@ -4445,8 +6131,9 @@ ${content}`;
       let usage = { promptTokens: 0, completionTokens: 0 };
       const maxTurns = 10;
       for (let turn = 0; turn < maxTurns; turn++) {
+        const activeMessages = truncateMessages(messages, 60);
         const response = await chatCompletion({
-          messages,
+          messages: activeMessages,
           tools: openaiTools.length > 0 ? openaiTools : void 0,
           signal,
           onToken: turn === 0 ? onToken : void 0
@@ -4470,12 +6157,14 @@ ${content}`;
           saveSession(sessionId, session.messages);
           return { response: fullResponse, subagentType: type, turnCount: turn + 1, usage };
         }
-        messages.push({ role: "assistant", content: content || null, tool_calls: toolCalls });
-        for (const tc of toolCalls) {
+        const sanitizedToolCalls = sanitizeToolCalls(toolCalls);
+        messages.push({ role: "assistant", content: content || "", tool_calls: sanitizedToolCalls });
+        for (const tc of sanitizedToolCalls) {
           const callId = tc.id;
           const toolName = tc.function?.name || tc.name;
           const toolArgs = tc.function?.arguments || tc.arguments;
           const parsedArgs = (() => {
+            if (typeof toolArgs === "object" && toolArgs !== null) return toolArgs;
             try {
               return JSON.parse(toolArgs || "{}");
             } catch {
@@ -4512,7 +6201,16 @@ ${content}`;
     }) {
       const session = getSession2(sessionId);
       if (preset === Preset2.None) {
-        preset = inferPresetFromPrompt2(userMessage);
+        if (session.metadata.preset && session.metadata.preset !== Preset2.None) {
+          preset = session.metadata.preset;
+        } else {
+          preset = inferPresetFromPrompt2(userMessage);
+          if (preset !== Preset2.None) {
+            session.metadata.preset = preset;
+          }
+        }
+      } else {
+        session.metadata.preset = preset;
       }
       const permissionMode = getPermissionForPreset2(preset);
       const systemMsg = buildSystemMessage(preset, permissionMode);
@@ -4690,6 +6388,8 @@ var require_chat = __commonJS({
       });
       html = html.replace(/\n\n/g, "</p><p>");
       html = html.replace(/\n/g, "<br>");
+      const proceedRegex = /(Should I proceed(?:\s+to\s+implement\s+the\s+next\s+part)?\??|Kya main aage ka part implement krdu\??)/gi;
+      html = html.replace(proceedRegex, '$1<br><button class="proceed-btn" style="margin-top:8px;background:var(--accent);color:#000;border:none;border-radius:4px;padding:6px 12px;cursor:pointer;font-weight:600;font-size:12px;display:inline-flex;align-items:center;gap:4px;">Proceed &rarr;</button>');
       return "<p>" + html + "</p>";
     }
     var ClawChatViewProvider2 = class {
@@ -4714,7 +6414,16 @@ var require_chat = __commonJS({
               this.postMessage({ type: "connectionStatus", connected: !!require_client().getApiKey() });
               break;
             case "sendMessage":
-              await this.handleMessage(data.text, data.mode);
+              await this.handleMessage(data.text, data.mode, data.attachments);
+              break;
+            case "runOcr":
+              try {
+                const { runOcrLocal } = require_ocr_helper();
+                const text = await runOcrLocal(data.base64 || data.filePath);
+                this.postMessage({ type: "ocrResult", filePath: data.filePath, text });
+              } catch (err) {
+                this.postMessage({ type: "ocrResult", filePath: data.filePath, error: err.message });
+              }
               break;
             case "setMode":
               this.currentPreset = fromString2(data.mode);
@@ -4828,9 +6537,15 @@ var require_chat = __commonJS({
         this.postMessage({ type: "selectedCode", code: null });
       }
       insertCodeAtCursor(code) {
-        const editor = vscode2.window.activeTextEditor;
-        if (editor) {
-          editor.edit((eb) => eb.replace(editor.selection, code));
+        try {
+          const editor = vscode2.window.activeTextEditor;
+          if (editor && !editor.document.isClosed) {
+            editor.edit((eb) => eb.replace(editor.selection, code)).then(null, (err) => {
+              console.error("[claw] insertCodeAtCursor edit failed:", err);
+            });
+          }
+        } catch (e) {
+          console.error("[claw] insertCodeAtCursor error:", e);
         }
       }
       async undoChange(change) {
@@ -4875,6 +6590,7 @@ var require_chat = __commonJS({
             this.postMessage({
               type: "fileAttached",
               name: fileName,
+              path: fileUri.fsPath,
               content: `data:image/${ext === "jpg" ? "jpeg" : ext};base64,${base64}`,
               isImage: true
             });
@@ -4884,6 +6600,7 @@ var require_chat = __commonJS({
             this.postMessage({
               type: "fileAttached",
               name: fileName,
+              path: fileUri.fsPath,
               content: text,
               isImage: false
             });
@@ -4909,16 +6626,37 @@ var require_chat = __commonJS({
       async sendMessageToChat(text, mode) {
         if (this.view) {
           vscode2.commands.executeCommand("workbench.view.extension.claw-sidebar");
-          await this.handleMessage(text, mode);
+          await this.handleMessage(text, mode, []);
         }
       }
-      async handleMessage(text, mode) {
-        if (!text) return;
-        console.log("[claw] handleMessage called");
+      async handleMessage(text, mode, attachments = []) {
+        if (!text && (!attachments || attachments.length === 0)) return;
+        console.log("[claw] handleMessage called with attachments:", attachments.length);
         this._abortController = new AbortController();
         const signal = this._abortController.signal;
-        this.postMessage({ type: "userMessage", text });
+        this.postMessage({ type: "userMessage", text, attachments });
         const preset = fromString2(mode);
+        let attachedFilesText = "";
+        const attachedImages = [];
+        if (attachments && attachments.length > 0) {
+          const textParts = [];
+          for (const att of attachments) {
+            if (att.isImage) {
+              attachedImages.push({ content: att.content });
+              const ocrTextVal = att.ocrText ? att.ocrText.trim() : "";
+              textParts.push(`[Image Attached: "${att.name}"]
+Local OCR Extracted Text: ${ocrTextVal || "(No text detected inside this image by local OCR)"}
+Important: The image text has already been extracted locally above, and the visual image itself is attached as a multimodal input. Do NOT ask the user for the file path, and do NOT try to call ocr_image on this file (as it is outside the workspace). You can analyze both the visual layout/colors of the image and the extracted text to fulfill the user's request.`);
+            } else {
+              textParts.push(`--- START OF FILE: ${att.name} ---
+${att.content}
+--- END OF FILE: ${att.name} ---`);
+            }
+          }
+          if (textParts.length > 0) {
+            attachedFilesText = textParts.join("\n\n");
+          }
+        }
         let accumulated = "";
         const onToken = (token) => {
           accumulated += token;
@@ -4943,6 +6681,8 @@ var require_chat = __commonJS({
             sessionId: this.sessionId,
             userMessage: text,
             preset,
+            attachedFilesText,
+            attachedImages,
             onToken,
             onToolCall,
             onToolResult: onToolResult2,
@@ -4951,14 +6691,36 @@ var require_chat = __commonJS({
           console.log("[claw] handleMessage: done, response=", (result.response || "").slice(0, 50));
           this.postMessage({ type: "done", response: result.response, preset: result.preset });
         } catch (err) {
-          console.log("[claw] handleMessage: error:", err.message);
-          if (err.message === "Request cancelled") {
+          let activeErr = err;
+          console.log("[claw] handleMessage: error:", activeErr.message);
+          if (activeErr.message && (activeErr.message.includes("image input") || activeErr.message.includes("support image") || activeErr.message.includes("multimodal")) && attachedImages.length > 0) {
+            try {
+              console.log("[claw] handleMessage: retrying without image payload (using OCR fallback)");
+              const result = await runAgent2({
+                sessionId: this.sessionId,
+                userMessage: text,
+                preset,
+                attachedFilesText,
+                attachedImages: [],
+                onToken,
+                onToolCall,
+                onToolResult: onToolResult2,
+                signal
+              });
+              console.log("[claw] handleMessage (retry): done, response=", (result.response || "").slice(0, 50));
+              this.postMessage({ type: "done", response: result.response, preset: result.preset });
+              return;
+            } catch (retryErr) {
+              activeErr = retryErr;
+            }
+          }
+          if (activeErr.message === "Request cancelled") {
             this.postMessage({ type: "cancelled" });
           } else {
-            if (err.message && err.message.startsWith("NO_API_KEY:")) {
-              this.postMessage({ type: "noApiKey", error: err.message });
+            if (activeErr.message && activeErr.message.startsWith("NO_API_KEY:")) {
+              this.postMessage({ type: "noApiKey", error: activeErr.message });
             } else {
-              this.postMessage({ type: "error", error: err.message });
+              this.postMessage({ type: "error", error: activeErr.message });
             }
           }
         }
@@ -5072,9 +6834,129 @@ code { background: var(--surface2); padding: 1px 5px; border-radius: 3px; font-s
 .tool-progress.change-card .change-reject:hover { opacity: 0.8; }
 .tool-progress.change-card .change-accept:disabled,
 .tool-progress.change-card .change-reject:disabled { opacity: 0.4; cursor: not-allowed; }
+
+/* Attachments Container & Chips */
+.attachments-container {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px 12px;
+  background: var(--surface);
+  border-top: 1px solid var(--border);
+}
+.attachment-chip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  background: var(--surface2);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 4px 8px;
+  font-size: 11px;
+  max-width: 100%;
+}
+.attachment-chip img {
+  width: 16px;
+  height: 16px;
+  object-fit: cover;
+  border-radius: 2px;
+}
+.attachment-chip .name {
+  max-width: 150px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.attachment-chip .ocr-status {
+  font-size: 9px;
+  background: var(--border);
+  padding: 1px 4px;
+  border-radius: 3px;
+  color: var(--text-muted);
+}
+.attachment-chip .ocr-status.processing {
+  color: var(--accent);
+  animation: pulse 1.2s infinite;
+}
+.attachment-chip .ocr-status.done {
+  color: var(--success);
+}
+.attachment-chip .ocr-status.error {
+  color: var(--error);
+}
+.attachment-chip .remove-btn {
+  cursor: pointer;
+  color: var(--text-muted);
+  font-size: 12px;
+  margin-left: 4px;
+}
+.attachment-chip .remove-btn:hover {
+  color: var(--error);
+}
+
+.input-area button#attachBtn {
+  background: none;
+  color: var(--text-muted);
+  border: none;
+  font-size: 18px;
+  cursor: pointer;
+  padding: 8px;
+  border-radius: 4px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: background 0.2s, color 0.2s;
+}
+.input-area button#attachBtn:hover {
+  background: var(--surface2);
+  color: var(--accent);
+}
+
+/* Drag and Drop Dropzone Overlay */
+.dropzone-overlay {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
+  background: rgba(30, 30, 30, 0.85);
+  backdrop-filter: blur(4px);
+  border: 2px dashed var(--accent);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  z-index: 1000;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.2s ease;
+}
+.dropzone-overlay.active {
+  opacity: 1;
+  pointer-events: auto;
+}
+.dropzone-overlay .icon {
+  font-size: 32px;
+  margin-bottom: 8px;
+  color: var(--accent);
+  animation: bounce 1.5s infinite;
+}
+.dropzone-overlay .text {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+}
+@keyframes bounce {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-8px); }
+}
 </style>
 </head>
 <body>
+<div class="dropzone-overlay" id="dropzoneOverlay">
+  <div class="icon">\u{1F4E5}</div>
+  <div class="text">Drop files or images here to attach</div>
+</div>
 <div class="header">
   <div class="header-left">
     <select id="presetSelect">
@@ -5082,6 +6964,8 @@ code { background: var(--surface2); padding: 1px 5px; border-radius: 3px; font-s
       <option value="audit">Audit</option>
       <option value="explain">Explain</option>
       <option value="implement">Implement</option>
+      <option value="frontend">Frontend UI</option>
+      <option value="browser">Browser Agent</option>
       <option value="none">None</option>
     </select>
     <span class="preset-badge" id="presetBadge"></span>
@@ -5116,7 +7000,9 @@ code { background: var(--surface2); padding: 1px 5px; border-radius: 3px; font-s
   </div>
 </div>
 <div class="chat-container" id="chatContainer"></div>
+<div class="attachments-container" id="attachmentsContainer" style="display:none"></div>
 <div class="input-area">
+  <button id="attachBtn" title="Attach file or image">\u{1F4CE}</button>
   <textarea id="inputBox" rows="1" placeholder="Message Claw..."></textarea>
   <button id="sendBtn">Send</button>
   <button id="cancelBtn" class="cancel" style="display:none">Stop</button>
@@ -5140,11 +7026,108 @@ code { background: var(--surface2); padding: 1px 5px; border-radius: 3px; font-s
   const pdTokens = document.getElementById('pdTokens');
   const pdNotConnected = document.getElementById('pdNotConnected');
   const pdConnected = document.getElementById('pdConnected');
+  const attachBtn = document.getElementById('attachBtn');
+  const attachmentsContainer = document.getElementById('attachmentsContainer');
+  const dropzoneOverlay = document.getElementById('dropzoneOverlay');
 
   let streaming = false;
   let profileOpen = false;
   let isConnected = false;
   let _rawText = '';
+  let attachedFiles = [];
+  let dragCounter = 0;
+
+  // Drag and Drop Event Listeners
+  window.addEventListener('dragenter', (e) => {
+    e.preventDefault();
+    dragCounter++;
+    if (dragCounter === 1) {
+      dropzoneOverlay.classList.add('active');
+    }
+  });
+
+  window.addEventListener('dragover', (e) => {
+    e.preventDefault();
+  });
+
+  window.addEventListener('dragleave', (e) => {
+    e.preventDefault();
+    dragCounter--;
+    if (dragCounter === 0) {
+      dropzoneOverlay.classList.remove('active');
+    }
+  });
+
+  window.addEventListener('drop', async (e) => {
+    e.preventDefault();
+    dragCounter = 0;
+    dropzoneOverlay.classList.remove('active');
+
+    const files = e.dataTransfer.files;
+    if (files && files.length > 0) {
+      for (const file of files) {
+        await processDroppedFile(file);
+      }
+    }
+  });
+
+  // Clipboard Paste Image Support
+  window.addEventListener('paste', (e) => {
+    const items = (e.clipboardData || e.originalEvent?.clipboardData)?.items;
+    if (items) {
+      for (const item of items) {
+        if (item.type.indexOf('image') !== -1) {
+          const file = item.getAsFile();
+          if (file) {
+            const name = 'pasted_image_' + Date.now() + '.png';
+            const path = name;
+            const reader = new FileReader();
+            reader.onload = function(event) {
+              addAttachment({
+                name: name,
+                path: path,
+                content: event.target.result,
+                isImage: true
+              });
+            };
+            reader.readAsDataURL(file);
+            e.preventDefault();
+          }
+        }
+      }
+    }
+  });
+
+  async function processDroppedFile(file) {
+    const name = file.name;
+    const path = file.path || file.name;
+    const ext = name.split('.').pop().toLowerCase();
+    const imageExts = ['jpg', 'jpeg', 'png', 'bmp', 'webp', 'gif'];
+    const isImage = imageExts.includes(ext);
+
+    return new Promise((resolve) => {
+      const reader = new FileReader();
+      reader.onload = function(event) {
+        const content = event.target.result;
+        addAttachment({
+          name: name,
+          path: path,
+          content: content,
+          isImage: isImage
+        });
+        resolve();
+      };
+      reader.onerror = function() {
+        resolve();
+      };
+
+      if (isImage) {
+        reader.readAsDataURL(file);
+      } else {
+        reader.readAsText(file);
+      }
+    });
+  }
 
   vscode.postMessage({ type: 'getConnectionStatus' });
 
@@ -5326,7 +7309,7 @@ code { background: var(--surface2); padding: 1px 5px; border-radius: 3px; font-s
     }
   }
 
-  function addMessage(type, content, extra) {
+  function addMessage(type, content, extra, attachments) {
     const el = document.createElement('div');
     el.className = 'message ' + type;
 
@@ -5338,6 +7321,37 @@ code { background: var(--surface2); padding: 1px 5px; border-radius: 3px; font-s
     else if (type === 'tool') label.classList.add('tool-label');
     label.textContent = labelMap[type] || type;
     el.appendChild(label);
+
+    if (attachments && attachments.length > 0) {
+      const attsDiv = document.createElement('div');
+      attsDiv.style.cssText = 'display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px;padding-bottom:6px;border-bottom:1px solid rgba(255,255,255,0.05);';
+      for (const att of attachments) {
+        const attEl = document.createElement('div');
+        attEl.style.cssText = 'display:flex;align-items:center;gap:6px;background:rgba(255,255,255,0.05);padding:2px 6px;border-radius:3px;font-size:10.5px;border:1px solid rgba(255,255,255,0.1);';
+        
+        if (att.isImage) {
+          const img = document.createElement('img');
+          img.src = att.content;
+          img.style.cssText = 'width:14px;height:14px;object-fit:cover;border-radius:1px;';
+          attEl.appendChild(img);
+        }
+        
+        const nameSpan = document.createElement('span');
+        nameSpan.textContent = att.name;
+        attEl.appendChild(nameSpan);
+        
+        if (att.isImage && att.ocrText) {
+          const ocrBadge = document.createElement('span');
+          ocrBadge.textContent = 'OCR';
+          ocrBadge.style.cssText = 'font-size:8px;background:var(--success);color:#000;padding:0 3px;border-radius:2px;font-weight:bold;margin-left:4px;';
+          ocrBadge.title = 'OCR Text:\\n' + att.ocrText;
+          attEl.appendChild(ocrBadge);
+        }
+        
+        attsDiv.appendChild(attEl);
+      }
+      el.appendChild(attsDiv);
+    }
 
     if (content) {
       const text = document.createElement('div');
@@ -5463,6 +7477,10 @@ code { background: var(--surface2); padding: 1px 5px; border-radius: 3px; font-s
     vscode.postMessage({ type: 'setMode', mode: presetSelect.value });
   });
 
+  attachBtn.addEventListener('click', () => {
+    vscode.postMessage({ type: 'attachFile' });
+  });
+
   sendBtn.addEventListener('click', sendMessage);
   cancelBtn.addEventListener('click', () => {
     vscode.postMessage({ type: 'cancel' });
@@ -5483,14 +7501,50 @@ code { background: var(--surface2); padding: 1px 5px; border-radius: 3px; font-s
     inputBox.style.height = Math.min(inputBox.scrollHeight, 120) + 'px';
   });
 
+  document.addEventListener('click', (e) => {
+    if (e.target && e.target.classList.contains('proceed-btn')) {
+      inputBox.value = 'proceed';
+      sendMessage();
+      e.target.disabled = true;
+      e.target.style.opacity = '0.5';
+      e.target.style.cursor = 'not-allowed';
+      e.target.textContent = 'Proceeding...';
+    }
+  });
+
+  function updateSendButtonState() {
+    const isProcessingOcr = attachedFiles.some(f => f.isImage && f.ocrStatus === 'processing');
+    if (isProcessingOcr) {
+      sendBtn.disabled = true;
+      sendBtn.textContent = 'OCR...';
+      sendBtn.style.opacity = '0.6';
+      sendBtn.style.cursor = 'not-allowed';
+    } else {
+      sendBtn.disabled = false;
+      sendBtn.textContent = 'Send';
+      sendBtn.style.opacity = '1.0';
+      sendBtn.style.cursor = 'pointer';
+    }
+  }
+
   function sendMessage() {
+    if (attachedFiles.some(f => f.isImage && f.ocrStatus === 'processing')) return;
     const text = inputBox.value.trim();
-    if (!text || streaming) return;
+    if (!text && attachedFiles.length === 0 || streaming) return;
     inputBox.value = '';
     inputBox.style.height = 'auto';
 
-    addMessage('user', text);
-    vscode.postMessage({ type: 'sendMessage', text, mode: presetSelect.value });
+    const currentAttachments = [...attachedFiles];
+    attachedFiles = [];
+    renderAttachments();
+    updateSendButtonState();
+
+    vscode.postMessage({
+      type: 'sendMessage',
+      text,
+      mode: presetSelect.value,
+      attachments: currentAttachments
+    });
 
     streaming = true;
     sendBtn.style.display = 'none';
@@ -5498,6 +7552,97 @@ code { background: var(--surface2); padding: 1px 5px; border-radius: 3px; font-s
     assistantMsgEl = null;
     _rawText = '';
     addThinking();
+  }
+
+  function addAttachment(file) {
+    if (attachedFiles.some(f => f.path === file.path)) return;
+
+    const attachment = {
+      name: file.name,
+      path: file.path,
+      content: file.content,
+      isImage: file.isImage,
+      ocrText: null,
+      ocrStatus: file.isImage ? 'processing' : null
+    };
+
+    attachedFiles.push(attachment);
+    renderAttachments();
+    updateSendButtonState();
+
+    if (file.isImage) {
+      updateOcrStatus(file.path, 'processing', 'Extracting text...');
+      vscode.postMessage({
+        type: 'runOcr',
+        filePath: file.path,
+        base64: file.content
+      });
+    }
+  }
+
+  function removeAttachment(filePath) {
+    attachedFiles = attachedFiles.filter(f => f.path !== filePath);
+    renderAttachments();
+    updateSendButtonState();
+  }
+
+  function updateOcrStatus(filePath, status, text) {
+    const file = attachedFiles.find(f => f.path === filePath);
+    if (file) {
+      file.ocrStatus = status;
+      if (status === 'done') {
+        file.ocrText = text;
+      }
+      renderAttachments();
+      updateSendButtonState();
+    }
+  }
+
+  function renderAttachments() {
+    attachmentsContainer.innerHTML = '';
+    if (attachedFiles.length === 0) {
+      attachmentsContainer.style.display = 'none';
+      return;
+    }
+
+    attachmentsContainer.style.display = 'flex';
+    attachedFiles.forEach(file => {
+      const chip = document.createElement('div');
+      chip.className = 'attachment-chip';
+
+      if (file.isImage) {
+        const img = document.createElement('img');
+        img.src = file.content;
+        chip.appendChild(img);
+      }
+
+      const nameSpan = document.createElement('span');
+      nameSpan.className = 'name';
+      nameSpan.textContent = file.name;
+      chip.appendChild(nameSpan);
+
+      if (file.isImage) {
+        const statusSpan = document.createElement('span');
+        statusSpan.className = 'ocr-status ' + (file.ocrStatus || '');
+        if (file.ocrStatus === 'processing') {
+          statusSpan.textContent = 'OCR...';
+        } else if (file.ocrStatus === 'done') {
+          statusSpan.textContent = 'OCR Done';
+          statusSpan.title = 'OCR Extracted Text:\\n' + file.ocrText;
+        } else if (file.ocrStatus === 'error') {
+          statusSpan.textContent = 'OCR Failed';
+        }
+        chip.appendChild(statusSpan);
+      }
+
+      const removeBtn = document.createElement('span');
+      removeBtn.className = 'remove-btn';
+      removeBtn.innerHTML = '&times;';
+      removeBtn.onclick = () => removeAttachment(file.path);
+      chip.appendChild(removeBtn);
+
+      attachmentsContainer.appendChild(chip);
+    });
   }
 
   // renderMarkdown and escapeHtml are inserted from the module-level functions
@@ -5522,13 +7667,21 @@ code { background: var(--surface2); padding: 1px 5px; border-radius: 3px; font-s
 
     switch (msg.type) {
       case 'userMessage':
-        addMessage('user', msg.text);
+        addMessage('user', msg.text, null, msg.attachments);
         streaming = true;
         sendBtn.style.display = 'none';
         cancelBtn.style.display = 'inline-block';
         assistantMsgEl = null;
         _rawText = '';
         addThinking();
+        break;
+
+      case 'ocrResult':
+        if (msg.error) {
+          updateOcrStatus(msg.filePath, 'error');
+        } else {
+          updateOcrStatus(msg.filePath, 'done', msg.text);
+        }
         break;
 
       case 'streamToken':
@@ -5556,6 +7709,7 @@ code { background: var(--surface2); padding: 1px 5px; border-radius: 3px; font-s
 
       case 'toolCall':
         addToolProgress(msg.tool, msg.args, msg.callId);
+        assistantMsgEl = null;
         break;
 
       case 'toolResult':
@@ -5661,7 +7815,7 @@ code { background: var(--surface2); padding: 1px 5px; border-radius: 3px; font-s
         break;
 
       case 'fileAttached':
-        vscode.postMessage({ type: 'attachFile', ...msg });
+        addAttachment(msg);
         break;
     }
   });
@@ -5859,6 +8013,7 @@ var { runAgent, runChatOnly } = require_conversation();
 var { getSession, deleteSession, clearAllSessions } = require_session();
 var { getPermissionForPreset } = require_permissions();
 var { getFrontendUrl, getApiKey } = require_client();
+var { setOcrContext } = require_ocr_helper();
 var chatProvider = null;
 var profileProvider = null;
 var statusBarItem = null;
@@ -5944,6 +8099,7 @@ function updateConnectionStatus() {
   }
 }
 function activate(context) {
+  setOcrContext(context);
   statusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
   statusBarItem.command = "workbench.view.extension.claw-sidebar";
   context.subscriptions.push(statusBarItem);
@@ -6063,8 +8219,13 @@ Instruction: ${instruction}`;
           });
           const fixedCode = extractCodeFromResponse(result.response);
           if (fixedCode) {
-            await editor.edit((eb) => eb.replace(selection, fixedCode));
-            vscode.window.showInformationMessage("Code fixed by Claw!");
+            const currentEditor = vscode.window.activeTextEditor;
+            if (currentEditor && currentEditor.document.uri.toString() === editor.document.uri.toString() && !currentEditor.document.isClosed) {
+              await currentEditor.edit((eb) => eb.replace(selection, fixedCode));
+              vscode.window.showInformationMessage("Code fixed by Claw!");
+            } else {
+              vscode.window.showWarningMessage("The original file was closed. The fix could not be applied automatically.");
+            }
           } else {
             vscode.window.showInformationMessage("Claw response received. Check the chat panel for details.");
             vscode.commands.executeCommand("workbench.view.extension.claw-sidebar");
@@ -6224,22 +8385,37 @@ Please analyze these problems and suggest fixes.`;
       this._onDidChangeCodeLenses = new vscode.EventEmitter();
       this.onDidChangeCodeLenses = this._onDidChangeCodeLenses.event;
     }
-    provideCodeLenses(document) {
-      const diagnostics = vscode.languages.getDiagnostics(document.uri);
-      if (!diagnostics.length) return [];
-      return diagnostics.map((d) => {
-        const range = new vscode.Range(d.range.start, d.range.start);
-        return new vscode.CodeLens(range, {
-          title: "$(error) Send to Rudra",
-          command: "claw.sendProblemsToRudra",
-          arguments: [{ uri: document.uri.toString(), diagnostic: d }]
+    provideCodeLenses(document2) {
+      try {
+        if (!document2 || document2.isClosed) return [];
+        const isOpen = vscode.workspace.textDocuments.some((doc) => doc.uri.toString() === document2.uri.toString());
+        if (!isOpen) return [];
+        const diagnostics = vscode.languages.getDiagnostics(document2.uri);
+        if (!diagnostics.length) return [];
+        return diagnostics.map((d) => {
+          const range = new vscode.Range(d.range.start, d.range.start);
+          return new vscode.CodeLens(range, {
+            title: "$(error) Send to Rudra",
+            command: "claw.sendProblemsToRudra",
+            arguments: [{ uri: document2.uri.toString(), diagnostic: d }]
+          });
         });
-      });
+      } catch (e) {
+        return [];
+      }
     }
   }();
   context.subscriptions.push(
     vscode.languages.registerCodeLensProvider({ scheme: "file" }, diagLensProvider),
-    vscode.languages.onDidChangeDiagnostics(() => diagLensProvider._onDidChangeCodeLenses.fire())
+    vscode.languages.onDidChangeDiagnostics(() => {
+      try {
+        const activeDoc = vscode.window.activeTextEditor?.document;
+        if (activeDoc && !activeDoc.isClosed) {
+          diagLensProvider._onDidChangeCodeLenses.fire();
+        }
+      } catch (e) {
+      }
+    })
   );
   context.subscriptions.push(
     vscode.commands.registerCommand("claw.switchAgent", async () => {
@@ -6249,6 +8425,7 @@ Please analyze these problems and suggest fixes.`;
           { label: "Audit", description: "Security & code review (read-only)" },
           { label: "Explain", description: "Code explanation & teaching" },
           { label: "Implement", description: "Code writing & editing" },
+          { label: "Browser", description: "Browser testing & feature extraction" },
           { label: "None", description: "Default assistant (no bias)" }
         ],
         { placeHolder: "Select agent mode" }

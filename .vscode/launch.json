@@ -1,0 +1,17 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Run Extension",
+      "type": "extensionHost",
+      "request": "launch",
+      "args": [
+        "--extensionDevelopmentPath=${workspaceFolder}/claw-code-extension"
+      ],
+      "outFiles": [
+        "${workspaceFolder}/claw-code-extension/dist/**/*.js"
+      ],
+      "preLaunchTask": "npm: build-extension"
+    }
+  ]
+}
