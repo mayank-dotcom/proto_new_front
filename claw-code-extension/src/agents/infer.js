@@ -1,9 +1,13 @@
 const { Preset } = require('./presets');
 
-function inferPresetFromPrompt(prompt) {
-  if (!prompt) return Preset.None;
+function inferPresetFromPrompt(prompt, hasAttachedImages = false) {
+  if (!prompt && !hasAttachedImages) return Preset.None;
 
-  const p = prompt.trim().toLowerCase();
+  const p = prompt ? prompt.trim().toLowerCase() : '';
+  if (!p && hasAttachedImages) {
+    // If user only sent images without text, assume they want feature extraction
+    return Preset.FeatureExtraction;
+  }
   if (!p) return Preset.None;
 
   const featureExtractionHits = [
@@ -30,11 +34,22 @@ function inferPresetFromPrompt(prompt) {
     'frontend', 'ui', 'ux', 'design', 'style', 'css', 'html', 'theme', 'look',
     'aesthetics', 'animation', 'gradient', 'page', 'screen', 'font', 'card',
     'flexbox', 'grid', 'glassmorphism', 'hover', 'transition', 'responsive',
+    'sketch', 'draw', 'drawing', 'canvas', 'layout', 'prototype', 'landing',
+    'button', 'input', 'navbar', 'header', 'footer', 'sidebar', 'modal',
+    'tailwind', 'bootstrap', 'material', 'component', 'dashboard', 'login',
+    'signup', 'form', 'table', 'chart', 'menu', 'dropdown', 'carousel',
+    'screenshot', 'reference', 'mockup', 'wireframe', 'visual',
     // Hinglish / Hindi
     'sajao', 'rang', 'color', 'sunder', 'acha dikhe', 'design karo', 'aesthetics',
     'ui banao', 'ui banaye', 'font badlo', 'background badlo',
+    'sketch banao', 'draw karo', 'design banao', 'page banao',
+    'aise dikhe', 'jaisa dikhe', 'yeh dekho', 'image dekho',
   ];
   if (frontendHits.some(k => p.includes(k))) {
+    // If frontend keywords AND images attached, do feature extraction first
+    if (hasAttachedImages) {
+      return Preset.FeatureExtraction;
+    }
     return Preset.Frontend;
   }
 

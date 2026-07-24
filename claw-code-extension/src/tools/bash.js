@@ -9,27 +9,69 @@ const fs = require('fs');
  * stripped), so we probe well-known locations directly.
  */
 function resolvePowerShellPath() {
-  // Prefer the env-var-driven path so it works on non-C: installs
-  const systemRoot =
-    process.env.SystemRoot ||
-    process.env.WINDIR ||
-    process.env.windir ||
-    'C:\\Windows';
+  const { execSync } = require('child_process');
+
+  // Try using 'where' command to find powershell on PATH (most reliable)
+  try {
+    const result = execSync('where powershell', { windowsHide: true, encoding: 'utf8', timeout: 5000 });
+    const firstPath = result.split('\n')[0].trim();
+    if (firstPath && firstPath.toLowerCase().includes('powershell')) {
+      return firstPath;
+    }
+  } catch (_) {}
+
+  // Try using 'where' for pwsh (PowerShell 7+)
+  try {
+    const result = execSync('where pwsh', { windowsHide: true, encoding: 'utf8', timeout: 5000 });
+    const firstPath = result.split('\n')[0].trim();
+    if (firstPath && firstPath.toLowerCase().includes('pwsh')) {
+      return firstPath;
+    }
+  } catch (_) {}
+
+  // Normalize Windows directory path (handle wrong casing from env vars)
+  let systemRoot = process.env.SystemRoot || process.env.WINDIR || process.env.windir;
+  if (systemRoot) {
+    // Normalize to correct casing
+    try {
+      const normalized = fs.realpathSync(systemRoot);
+      systemRoot = normalized;
+    } catch (_) {
+      // If realpath fails, use the env var as-is but normalize the path
+      systemRoot = systemRoot.replace(/\\+/g, '\\\\').replace(/\//g, '\\');
+    }
+  } else {
+    systemRoot = 'C:\\Windows';
+  }
+
   const candidates = [
+    // PowerShell 7+ (pwsh) - check first as it's more modern
+    path.join(systemRoot, 'System32', 'PowerShell', '7', 'pwsh.exe'),
     path.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
     path.join(systemRoot, 'SysWOW64', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
-    // PowerShell 7+ (pwsh)
     'C:\\Program Files\\PowerShell\\7\\pwsh.exe',
+    'C:\\Program Files (x86)\\PowerShell\\7\\pwsh.exe',
     'C:\\Program Files\\PowerShell\\7-preview\\pwsh.exe',
-    // Absolute fallback
-    'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
   ];
+
   for (const candidate of candidates) {
     try {
       if (fs.existsSync(candidate)) return candidate;
     } catch (_) {}
   }
-  // Last resort — hope it is on PATH somehow
+
+  // Last resort — try cmd.exe as fallback on Windows
+  if (process.platform === 'win32') {
+    const cmdPath = process.env.ComSpec || 'C:\\Windows\\System32\\cmd.exe';
+    try {
+      if (fs.existsSync(cmdPath)) {
+        // Return cmd.exe as fallback - it can still run npm/npx commands
+        return cmdPath;
+      }
+    } catch (_) {}
+  }
+
+  // Absolute last resort
   return 'powershell.exe';
 }
 
@@ -92,7 +134,7 @@ const WRITE_COMMANDS = new Set([
 
 const STATE_MODIFYING_COMMANDS = new Set([
   'apt', 'apt-get', 'yum', 'dnf', 'pacman', 'brew',
-  'pip', 'pip3', 'npm', 'yarn', 'pnpm', 'bun', 'cargo', 'gem', 'go', 'rustup',
+  'pip', 'pip3', 'npm', 'npx', 'yarn', 'pnpm', 'bun', 'cargo', 'gem', 'go', 'rustup',
   'docker', 'docker-compose', 'podman',
   'systemctl', 'service', 'mount', 'umount',
   'kill', 'pkill', 'killall', 'reboot', 'shutdown', 'halt', 'poweroff',
@@ -133,6 +175,7 @@ const READ_ONLY_COMMANDS = new Set([
   'get-process', 'get-service', 'get-wmiobject',
   'netstat', 'ipconfig', 'nslookup', 'host', 'whois',
   'ping', 'tracert', 'pathping', 'route', 'arp',
+  'cd', 'pushd', 'popd',
 ]);
 
 const DESTRUCTIVE_PATTERNS = [
@@ -174,7 +217,7 @@ const PROCESS_COMMANDS = new Set([
 
 const PACKAGE_COMMANDS = new Set([
   'apt', 'apt-get', 'yum', 'dnf', 'pacman', 'brew',
-  'pip', 'pip3', 'npm', 'yarn', 'pnpm', 'bun', 'cargo', 'gem', 'go', 'rustup',
+  'pip', 'pip3', 'npm', 'npx', 'yarn', 'pnpm', 'bun', 'cargo', 'gem', 'go', 'rustup',
   'snap', 'flatpak', 'choco', 'scoop', 'winget', 'nuget',
 ]);
 
@@ -428,7 +471,8 @@ function isTargetingSystemPath(command) {
 
 function classifyBashPermission(command) {
   const first = extractFirstCommand(command);
-  const cwd = process.cwd();
+  const workspaceFolder = vscode.workspace.workspaceFolders?.[0];
+  const cwd = workspaceFolder?.uri.fsPath || process.cwd();
 
   const tokens = command.split(/\s+/);
   let hasOutsidePath = false;
@@ -566,7 +610,10 @@ function disposeTerminals() {
  * Resolve a potentially relative cwd to an absolute path using the workspace root.
  */
 function resolveCwd(cwd) {
-  if (!cwd) return undefined;
+  if (!cwd) {
+    const workspaceFolder = vscode.workspace.workspaceFolders?.[0];
+    return workspaceFolder?.uri.fsPath || process.cwd();
+  }
   if (path.isAbsolute(cwd)) return cwd;
   const workspaceFolder = vscode.workspace.workspaceFolders?.[0];
   const workspaceRoot = workspaceFolder?.uri.fsPath || process.cwd();
@@ -718,7 +765,7 @@ async function runInTerminal(command, options) {
   // Capture active ports before running the command
   const portsBefore = await getListeningPorts();
 
-  var terminalName = 'Claw: ' + command.slice(0, 40);
+  var terminalName = 'Rudra: ' + command.slice(0, 40);
   var terminal = vscode.window.createTerminal({ name: terminalName, cwd: cwd });
   _terminals.push(terminal);
   const disposable = vscode.window.onDidCloseTerminal(function(closedTerminal) {
@@ -812,6 +859,23 @@ async function runInChildProcess(command, shell, shellFlags, options = {}) {
       exitCode: -1, done: true, reason: 'error',
     };
   }
+
+  // Verify shell exists before attempting spawn
+  if (shell && typeof shell === 'string') {
+    try {
+      if (!fs.existsSync(shell)) {
+        return {
+          output: `[Error: Shell '${shell}' not found. Please ensure PowerShell or cmd.exe is installed and accessible.]`,
+          stdout: '',
+          stderr: `[Error: Shell not found: ${shell}]`,
+          exitCode: -1,
+          done: true,
+          reason: 'shell-not-found',
+        };
+      }
+    } catch (_) {}
+  }
+
   const { cwd, waitFor = 10, maxWait = 60, signal, permissionMode } = options;
 
   const effectiveMode = permissionMode || PermissionLevel.WorkspaceWrite;
@@ -826,12 +890,17 @@ async function runInChildProcess(command, shell, shellFlags, options = {}) {
 
   const spawnCwd = resolveCwd(cwd);
   const waitMs = Math.min((maxWait || 600) * 1000, 600_000);
+  const portsBefore = await getListeningPorts();
+  const startTime = Date.now();
   let resolved = false;
+
+  // Use proper Windows env with correct PATH
+  const spawnEnv = process.platform === 'win32' ? buildWindowsEnv() : { ...process.env };
 
   return new Promise((resolve) => {
     const child = spawn(shell, [...shellFlags, command], {
       cwd: spawnCwd,
-      env: { ...process.env },
+      env: spawnEnv,
       windowsHide: true,
     });
 
@@ -839,6 +908,7 @@ async function runInChildProcess(command, shell, shellFlags, options = {}) {
 
     let stdout = '';
     let stderr = '';
+    let checkInterval;
 
     child.stdout.on('data', (data) => {
       stdout += data.toString();
@@ -851,9 +921,62 @@ async function runInChildProcess(command, shell, shellFlags, options = {}) {
     function finish(output, reason) {
       if (resolved) return;
       resolved = true;
+      if (checkInterval) clearInterval(checkInterval);
       if (_activeProcess === child) _activeProcess = null;
       resolve(output);
     }
+
+    checkInterval = setInterval(async () => {
+      if (resolved) {
+        clearInterval(checkInterval);
+        return;
+      }
+      
+      const outputText = (stdout + stderr).toLowerCase();
+      const isServerLog = 
+        outputText.includes('http://localhost:') ||
+        outputText.includes('http://127.0.0.1:') ||
+        outputText.includes('listening on') ||
+        outputText.includes('server running') ||
+        outputText.includes('server started') ||
+        outputText.includes('started server') ||
+        outputText.includes('running at') ||
+        outputText.includes('local:') ||
+        outputText.includes('network:') ||
+        outputText.includes('ready in') ||
+        outputText.includes('press ctrl+c to');
+
+      if (isServerLog) {
+        finish({
+          output: truncateOutput(stdout || stderr) + '\n\n[VERIFIED] Server started successfully and is running in the background.',
+          stdout: truncateOutput(stdout),
+          stderr: truncateOutput(stderr),
+          exitCode: 0,
+          done: true,
+          reason: 'background-server',
+          validation,
+          warn: validation.result === ValidationResult.Warn ? validation.message : undefined,
+        }, 'completed');
+        return;
+      }
+      
+      if (Date.now() - startTime > 1500) {
+        const currentPorts = await getListeningPorts();
+        const newPorts = [...currentPorts].filter(p => !portsBefore.has(p));
+        if (newPorts.length > 0) {
+          finish({
+            output: truncateOutput(stdout || stderr) + `\n\n[VERIFIED] Server started and is listening on port(s): ${newPorts.join(', ')} (running in background).`,
+            stdout: truncateOutput(stdout),
+            stderr: truncateOutput(stderr),
+            exitCode: 0,
+            done: true,
+            reason: 'background-server',
+            validation,
+            warn: validation.result === ValidationResult.Warn ? validation.message : undefined,
+          }, 'completed');
+        }
+      }
+    }, 500);
 
     child.on('close', (code) => {
       finish({

@@ -6,7 +6,7 @@ class QueryEngineConfig {
   constructor(opts = {}) {
     this.maxTurns = opts.maxTurns || 25;
     this.maxBudgetTokens = opts.maxBudgetTokens || 0;
-    this.compactAfterTurns = opts.compactAfterTurns || 12;
+    this.compactAfterTurns = opts.compactAfterTurns || 100;
   }
 }
 

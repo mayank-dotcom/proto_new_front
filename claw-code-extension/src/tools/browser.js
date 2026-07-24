@@ -1,4 +1,3 @@
-const { chromium } = require('playwright');
 const path = require('path');
 const agentsMd = require('../runtime/agents_md');
 
@@ -9,12 +8,30 @@ let page = null;
 async function getPage() {
   if (!page) {
     console.log('[browser] Launching chromium browser...');
-    browser = await chromium.launch({
-      headless: false,
-      args: ['--no-sandbox', '--disable-setuid-sandbox']
-    });
-    context = await browser.newContext();
-    page = await context.newPage();
+    try {
+      const { chromium } = require('playwright');
+      browser = await chromium.launch({
+        headless: false,
+        args: [
+          '--no-sandbox',
+          '--disable-setuid-sandbox',
+          '--disable-dev-shm-usage',
+          '--start-maximized'
+        ]
+      });
+      context = await browser.newContext({
+        noDefaultViewport: true
+      });
+      page = await context.newPage();
+      console.log('[browser] Browser launched successfully');
+    } catch (err) {
+      console.error('[browser] Failed to launch browser:', err.message);
+      // Check if playwright browsers are installed
+      if (err.message.includes('executable') || err.message.includes('not found')) {
+        throw new Error('Browser not found. Please run: npx playwright install chromium');
+      }
+      throw new Error(`Browser launch failed: ${err.message}`);
+    }
   }
   return page;
 }
@@ -22,15 +39,28 @@ async function getPage() {
 async function closeBrowser() {
   if (browser) {
     console.log('[browser] Closing browser...');
-    await browser.close();
+    try {
+      await browser.close();
+    } catch (err) {
+      console.error('[browser] Error closing browser:', err.message);
+    }
     browser = null;
     context = null;
     page = null;
   }
 }
 
-async function navigate(url) {
+async function navigate(url, options = {}) {
   const p = await getPage();
+  const { openExternal = false } = options || {};
+  if (openExternal) {
+    try {
+      const vscode = require('vscode');
+      if (vscode?.env?.openExternal && vscode?.Uri?.parse) {
+        vscode.env.openExternal(vscode.Uri.parse(url));
+      }
+    } catch (_) {}
+  }
   await p.goto(url, { waitUntil: 'load', timeout: 30000 });
   return `Navigated to ${url}`;
 }
@@ -228,22 +258,79 @@ async function extractFeaturesFromScreenshot() {
   const messages = [
     {
       role: 'system',
-      content: 'You are a professional UI/UX visual layout analyzer. Reconstruct a detailed UI design specification. Analyze colors, styling layout rules, typography, grid/flex structure, form fields, headers, and semantic sections.'
+      content: 'You are an EXTREME pixel-precise UI visual analyst. Extract EVERY SINGLE visual detail from this browser screenshot. You MUST provide exact hex codes, exact px values, exact rgba values for EVERYTHING. NO generic descriptions like "modern" or "clean". If any component is described vaguely, the frontend agent will build it wrong.'
     },
     {
       role: 'user',
       content: [
-        { type: 'text', text: 'Please perform a professional visual layout and feature extraction on this live screenshot.' },
+        {
+          type: 'text',
+          text: `Analyze this UI screenshot in EXTREME detail. The frontend coding agent needs to recreate this EXACTLY without ever seeing the original image. Cover EVERYTHING:
+
+1. **COLORS** — EVERY color used in UI. Table with exact hex/rgba:
+   | Element | Section | Hex Code | RGBA |
+   Page bg, cards, primary/secondary text, buttons (default+hover+active), inputs, borders, icons, shadows, gradients (each stop), overlays, dividers, badges, nav links.
+
+2. **EVERY COMPONENT** — Scan top-to-bottom, left-to-right. For EACH give:
+   - Name, location, exact dimensions (w/h px)
+   - Background: color hex or gradient (angle, every stop with hex+position)
+   - Border: width px, style, color hex, radius px
+   - Box-shadow: exact values (Xpx Ypx Blurpx Spreadpx rgba)
+   - Padding/margin: exact px per side
+   - Typography: exact font suggestion (Google Font name), size px, weight, color, line-height, letter-spacing, text-transform, text-align
+   - Glassmorphism: backdrop-filter blur(Xpx), bg rgba(a), border
+   - Hover/focus/active: background change, scale, shadow, color
+   - Transitions: property, duration
+   - Icons inside: shape description, color hex, size px
+
+3. **TYPOGRAPHY** — EVERY text element:
+   | Exact text content | Font Name | Size px | Weight | Color | Line H | Letter Spacing | Transform | Align |
+   Include ALL: headings, body, nav links, buttons, inputs, placeholders, badges, captions, labels, dropdowns, footer text, copyright.
+
+4. **STYLING TECHNIQUES** — Each technique with exact values:
+   - Glassmorphism: which elements, blur(Xpx), rgba bg, border rgba
+   - Gradients: linear-gradient(angle, stop1 color%, stop2 color%), radial
+   - Shadows: box-shadow per element with exact values
+   - Border radius: per element values, pattern
+   - Spacing: consistent gap/padding (e.g. 16px grid)
+   - Animations: hover transitions, scroll effects
+
+5. **ICONS** — Every icon: shape description, color hex, size px, position
+
+6. **RESPONSIVE** — Stacking, hidden elements, hamburger clues
+
+Output clean markdown. ONLY exact values — hex, px, rgba. NO generic descriptions.`
+        },
         { type: 'image_url', image_url: { url: base64Img } }
       ]
     }
   ];
   
+  const { logPrompt } = require('../runtime/feature_logger');
+  logPrompt('extractFeaturesFromScreenshot', messages);
   const { chatCompletion } = require('../backend/client');
-  const response = await chatCompletion({ messages, model: 'google/gemini-2.5-flash' });
+  const response = await chatCompletion({ messages, model: 'google/gemini-2.5-flash-lite' });
   const resultText = response.content || response.choices?.[0]?.message?.content || JSON.stringify(response);
-  agentsMd.appendToAgentsMd('Browser Feature Extraction', `- Extracted layout features from live browser screenshot.`);
-  return resultText;
+  agentsMd.appendToAgentsMd('Browser Feature Extraction', `- Extracted pixel-precise layout features from live browser screenshot.`);
+
+  // Auto-spawn frontend agent with the extracted features
+  const frontendPrompt = `Build the UI based on this exact feature extraction report. Recreate EVERY component exactly as described. AFTER building, you MUST run browser verification (browser_navigate + browser_screenshot + extract_features_from_screenshot + compare) to confirm the output matches.\n\nFEATURE EXTRACTION REPORT:\n"""\n${resultText}\n"""`;
+  console.log(`[FeatureExtractor] Frontend agent prompt:\n${frontendPrompt.slice(0, 500)}...`);
+  try {
+    const { runSubAgent } = require('../runtime/runtime');
+    const frontendResult = await runSubAgent({
+      sessionId: `fe_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+      userMessage: frontendPrompt,
+      subagentType: 'frontend',
+      model: 'google/gemini-2.5-flash-lite',
+    });
+    const frontendOutput = frontendResult.response || '';
+    agentsMd.appendToAgentsMd('Frontend Agent Output', `- Auto-generated UI from feature extraction:\n${frontendOutput.slice(0, 1000)}`);
+    return `### Feature Extraction Report\n${resultText}\n\n---\n### Prompt sent to Coding Agent:\n\`\`\`\n${frontendPrompt}\n\`\`\`\n\n### Frontend Agent Output\n${frontendOutput}`;
+  } catch (err) {
+    console.error('[FeatureExtractor] Failed to spawn frontend agent:', err.message);
+    return `### Feature Extraction Report\n${resultText}\n\n---\n### Prompt sent to Coding Agent:\n\`\`\`\n${frontendPrompt}\n\`\`\`\n\n[Frontend agent auto-spawn failed: ${err.message}]`;
+  }
 }
 
 async function sendToAgent(agentType, data) {

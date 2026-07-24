@@ -13,7 +13,7 @@ let chatProvider = null;
 let profileProvider = null;
 let statusBarItem = null;
 
-const EXTENSION_ID = 'clawcode.claw-code';
+let EXTENSION_ID = 'rudraomniverse.rudranex-ai';
 
 function getEditorScheme() {
   const appName = (vscode.env.appName || '').toLowerCase();
@@ -36,16 +36,16 @@ class ClawUriHandler {
       const error = params.get('error');
       if (key) {
         await vscode.workspace.getConfiguration('claw').update('apiKey', key, vscode.ConfigurationTarget.Global);
-        vscode.window.showInformationMessage('Claw Code: Account connected! Fetching details...');
+        vscode.window.showInformationMessage('Rudra Code: Account connected! Fetching details...');
         await fetchAndUpdateUser();
         return;
       }
       if (error) {
-        vscode.window.showErrorMessage(`Claw Code: Account connection failed: ${error}`);
+        vscode.window.showErrorMessage(`Rudra Code: Account connection failed: ${error}`);
         return;
       }
     }
-    vscode.window.showErrorMessage('Claw Code: Failed to connect account - no API key received.');
+    vscode.window.showErrorMessage('Rudra Code: Failed to connect account - no API key received.');
   }
 }
 
@@ -60,7 +60,7 @@ async function fetchAndUpdateUser() {
     const user = await checkApiKey();
     if (user) {
       setCachedUser(user);
-      vscode.window.showInformationMessage('Claw: Connected as ' + user.name + ' | ' + (user.tokens_remaining || 0) + ' tokens');
+      vscode.window.showInformationMessage('Rudra: Connected as ' + user.name);
       if (chatProvider) {
         chatProvider.postMessage({
           type: 'userInfo',
@@ -75,7 +75,7 @@ async function fetchAndUpdateUser() {
     }
   } catch (e) {
     console.log('[claw] fetchAndUpdateUser error:', e.message);
-    vscode.window.showErrorMessage('Claw: Profile fetch failed - ' + e.message);
+    vscode.window.showErrorMessage('Rudra: Profile fetch failed - ' + e.message);
   }
   updateConnectionStatus();
 }
@@ -85,17 +85,17 @@ function updateConnectionStatus() {
   if (statusBarItem) {
     if (key) {
       if (_cachedUser && _cachedUser.name) {
-        statusBarItem.text = `$(link) Claw: ${_cachedUser.name}`;
+        statusBarItem.text = `$(link) Rudra: ${_cachedUser.name}`;
         statusBarItem.tooltip = `Connected as ${_cachedUser.name} (${_cachedUser.plan_name || 'No plan'})`;
       } else {
         const masked = key.length > 12 ? key.substring(0, 6) + '...' + key.slice(-4) : 'Connected';
-        statusBarItem.text = `$(link) Claw: ${masked}`;
-        statusBarItem.tooltip = 'Claw Code account connected. Click to manage.';
+        statusBarItem.text = `$(link) Rudra: ${masked}`;
+        statusBarItem.tooltip = 'Rudra Code account connected. Click to manage.';
       }
       statusBarItem.backgroundColor = undefined;
     } else {
       _cachedUser = null;
-      statusBarItem.text = '$(link-external) Claw: Connect Account';
+      statusBarItem.text = '$(link-external) Rudra: Connect Account';
       statusBarItem.tooltip = 'Click to connect your Rudranex account';
       statusBarItem.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
     }
@@ -103,6 +103,9 @@ function updateConnectionStatus() {
 }
 
 function activate(context) {
+  if (context.extension && context.extension.id) {
+    EXTENSION_ID = context.extension.id;
+  }
   setOcrContext(context);
   statusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
   statusBarItem.command = 'workbench.view.extension.claw-sidebar';
@@ -148,7 +151,7 @@ function activate(context) {
         if (!action) return;
         if (action.label === 'Disconnect') {
           vscode.workspace.getConfiguration('claw').update('apiKey', '', vscode.ConfigurationTarget.Global);
-          vscode.window.showInformationMessage('Claw Code: Account disconnected.');
+          vscode.window.showInformationMessage('Rudra Code: Account disconnected.');
           updateConnectionStatus();
           return;
         }
@@ -164,7 +167,7 @@ function activate(context) {
     vscode.commands.registerCommand('claw.checkConnection', async () => {
       const key = getApiKey();
       if (!key) {
-        vscode.window.showWarningMessage('Claw Code: No account connected. Use "Claw: Connect Account" to connect.');
+        vscode.window.showWarningMessage('Rudra Code: No account connected. Use "Rudra: Connect Account" to connect.');
         return;
       }
       try {
@@ -173,10 +176,10 @@ function activate(context) {
         if (user) {
           _cachedUser = user;
           updateConnectionStatus();
-          vscode.window.showInformationMessage(`Claw Code: Connected as ${user.name} | Plan: ${user.plan_name || 'N/A'} | Tokens: ${user.tokens_remaining || 0}`);
+          vscode.window.showInformationMessage(`Rudra Code: Connected as ${user.name} | Plan: ${user.plan_name || 'N/A'}`);
         } else {
           const action = await vscode.window.showErrorMessage(
-            'Claw Code: API key is invalid or expired. Reconnect?',
+            'Rudra Code: API key is invalid or expired. Reconnect?',
             'Reconnect'
           );
           if (action === 'Reconnect') {
@@ -184,7 +187,7 @@ function activate(context) {
           }
         }
       } catch (err) {
-        vscode.window.showErrorMessage(`Claw Code: Connection check failed: ${err.message}`);
+        vscode.window.showErrorMessage(`Rudra Code: Connection check failed: ${err.message}`);
       }
     })
   );
@@ -217,7 +220,7 @@ function activate(context) {
 
       await vscode.window.withProgress({
         location: vscode.ProgressLocation.Notification,
-        title: 'Claw: Fixing code...',
+        title: 'Rudra: Fixing code...',
         cancellable: false,
       }, async () => {
         try {
@@ -236,25 +239,25 @@ function activate(context) {
             const currentEditor = vscode.window.activeTextEditor;
             if (currentEditor && currentEditor.document.uri.toString() === editor.document.uri.toString() && !currentEditor.document.isClosed) {
               await currentEditor.edit(eb => eb.replace(selection, fixedCode));
-              vscode.window.showInformationMessage('Code fixed by Claw!');
+              vscode.window.showInformationMessage('Code fixed by Rudra!');
             } else {
               vscode.window.showWarningMessage('The original file was closed. The fix could not be applied automatically.');
             }
           } else {
-            vscode.window.showInformationMessage('Claw response received. Check the chat panel for details.');
+            vscode.window.showInformationMessage('Rudra response received. Check the chat panel for details.');
             vscode.commands.executeCommand('workbench.view.extension.claw-sidebar');
           }
         } catch (err) {
           if (err.message && err.message.startsWith('NO_API_KEY:')) {
             const action = await vscode.window.showErrorMessage(
-              'Claw Code: Connect your Rudranex account first.',
+              'Rudra Code: Connect your Rudranex account first.',
               'Connect Account'
             );
             if (action === 'Connect Account') {
               vscode.commands.executeCommand('claw.connectAccount');
             }
           } else {
-            vscode.window.showErrorMessage(`Claw fix failed: ${err.message}`);
+            vscode.window.showErrorMessage(`Rudra fix failed: ${err.message}`);
           }
         }
       });
@@ -282,7 +285,7 @@ function activate(context) {
 
       await vscode.window.withProgress({
         location: vscode.ProgressLocation.Notification,
-        title: 'Claw: Debugging code...',
+        title: 'Rudra: Debugging code...',
         cancellable: false,
       }, async () => {
         try {
@@ -301,14 +304,14 @@ function activate(context) {
         } catch (err) {
           if (err.message && err.message.startsWith('NO_API_KEY:')) {
             const action = await vscode.window.showErrorMessage(
-              'Claw Code: Connect your Rudranex account first.',
+              'Rudra Code: Connect your Rudranex account first.',
               'Connect Account'
             );
             if (action === 'Connect Account') {
               vscode.commands.executeCommand('claw.connectAccount');
             }
           } else {
-            vscode.window.showErrorMessage(`Claw debug failed: ${err.message}`);
+            vscode.window.showErrorMessage(`Rudra debug failed: ${err.message}`);
           }
         }
       });
@@ -448,7 +451,7 @@ function activate(context) {
       if (selection && chatProvider) {
         const preset = fromString(selection.label.toLowerCase());
         chatProvider.currentPreset = preset;
-        vscode.window.showInformationMessage(`Claw switched to: ${selection.label} mode`);
+        vscode.window.showInformationMessage(`Rudra switched to: ${selection.label} mode`);
       }
     })
   );

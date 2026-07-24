@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "items": [
+    {
+      "kind": "image",
+      "x": 0,
+      "y": 0,
+      "w": 323.3333435058594,
+      "h": 323.3333435058594,
+      "content": "d:\\office\\extension\\proto_new_front\\rudra-assets\\logo.png",
+      "effect": "",
+      "comment": "BACKGROUND",
+      "assetPath": "d:\\office\\extension\\proto_new_front\\rudra-assets\\logo.png",
+      "isBackground": true
+    }
+  ]
+}

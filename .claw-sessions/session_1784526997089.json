@@ -1,0 +1,18 @@
+{
+  "sessionId": "session_1784526997089",
+  "messages": [
+    {
+      "role": "user",
+      "content": "kjlnkl",
+      "timestamp": 1784527005980
+    },
+    {
+      "role": "assistant",
+      "content": "I couldn't interpret your input. Could you clarify or provide more details about what you need? For example:\n- Are you looking to explore the project structure?\n- Do you need help with coding or debugging?\n- Would you like to search for specific files or content?\n\nLet me know how I can assist you!",
+      "timestamp": 1784527012095
+    }
+  ],
+  "inputTokens": 0,
+  "outputTokens": 0,
+  "savedAt": 1784527013224
+}

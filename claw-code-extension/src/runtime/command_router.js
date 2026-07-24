@@ -87,7 +87,7 @@ class CommandRouter {
       const maxTurns = claw.get('maxTurns') || 25;
       return {
         success: true,
-        message: `Claw Code Configuration:\n  model: ${model}\n  maxTurns: ${maxTurns}\n  Use /config get <key> or /config set <key> <value>`,
+        message: `Rudra Code Configuration:\n  model: ${model}\n  maxTurns: ${maxTurns}\n  Use /config get <key> or /config set <key> <value>`,
       };
     }
     if (value) {
@@ -172,8 +172,8 @@ class CommandRouter {
     return {
       success: true,
       message: existing
-        ? 'Claw Code is already initialized in this workspace.'
-        : 'Claw Code initialized. Default settings applied.',
+        ? 'Rudra Code is already initialized in this workspace.'
+        : 'Rudra Code initialized. Default settings applied.',
     };
   }
 

@@ -1,0 +1,18 @@
+{
+  "sessionId": "session_1784524575357",
+  "messages": [
+    {
+      "role": "user",
+      "content": "yo",
+      "timestamp": 1784524594360
+    },
+    {
+      "role": "assistant",
+      "content": "Hello! How can I assist you today?",
+      "timestamp": 1784524599938
+    }
+  ],
+  "inputTokens": 0,
+  "outputTokens": 0,
+  "savedAt": 1784524600961
+}

@@ -1,4 +1,9 @@
-const vscode = require('vscode');
+let vscode = null;
+try {
+  vscode = require('vscode');
+} catch (_) {
+  vscode = null;
+}
 const path = require('path');
 const fs = require('fs');
 
@@ -6,8 +11,10 @@ const CLAW_DIR = '.claw';
 const AGENTS_MD_FILE = 'AGENTS.md';
 
 function getWorkspaceRoot() {
-  const folders = vscode.workspace.workspaceFolders;
-  return folders?.[0]?.uri?.fsPath || null;
+  if (vscode?.workspace?.workspaceFolders?.length) {
+    return vscode.workspace.workspaceFolders[0].uri?.fsPath || null;
+  }
+  return process.cwd();
 }
 
 function getClawDir() {

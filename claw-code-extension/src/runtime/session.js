@@ -1,3 +1,5 @@
+const { loadSession: storeLoadSession, listSessions: storeListSessions, deleteSession: storeDeleteSession } = require('./session_store');
+
 const sessions = new Map();
 
 class Session {
@@ -18,8 +20,8 @@ class Session {
     return this.messages;
   }
 
-  getContextMessages(maxTokens = 8000) {
-    const msgs = this.messages.slice(-50);
+  getContextMessages(maxTokens = 64000) {
+    const msgs = this.messages.slice(-200);
     return msgs;
   }
 
@@ -48,10 +50,34 @@ function clearAllSessions() {
   sessions.clear();
 }
 
+async function loadSessionIntoMemory(id) {
+  const loaded = await storeLoadSession(id);
+  const session = new Session(id);
+  if (loaded) {
+    session.messages = loaded.messages || [];
+    session.inputTokens = loaded.inputTokens || 0;
+    session.outputTokens = loaded.outputTokens || 0;
+  }
+  sessions.set(id, session);
+  return session;
+}
+
+async function deleteStoredSession(id) {
+  sessions.delete(id);
+  await storeDeleteSession(id);
+}
+
+async function listStoredSessions() {
+  return await storeListSessions();
+}
+
 module.exports = {
   Session,
   getSession,
   deleteSession,
   listSessions,
   clearAllSessions,
+  loadSessionIntoMemory,
+  deleteStoredSession,
+  listStoredSessions,
 };

@@ -1,0 +1,104 @@
+---
+name: "[Legacy] Rudranex AI Dark"
+slug: legacy-theme-m-n-theme_5ee1d6c26dd8
+modes: [light]
+color:
+  palette:
+    canvas: "#ffffff"
+    ink: "#1a1a1a"
+    ink-2: "#555555"
+    ink-3: "#8a8a8a"
+    line: "#e2e2e2"
+    primary: "#f8fafc"
+    on-primary: "#ffffff"
+    k-color-primary: "#f8fafc"
+    k-color-primary-hover: "#e2e8f0"
+    k-color-secondary: "#1e293b"
+    k-color-bg-page: "#020617"
+    k-color-bg-surface: "#0f172a"
+    k-color-bg-surface-hover: "#1e293b"
+    k-color-text-primary: "#ffffff"
+    k-color-text-secondary: "#94a3b8"
+    k-color-text-muted: "#64748b"
+    k-color-border: "#1e293b"
+    k-color-border-hover: "#334155"
+    k-color-accent: "#38bdf8"
+    k-color-success: "#22c55e"
+    k-color-warning: "#f59e0b"
+    k-color-error: "#ef4444"
+  semantic:
+    background.canvas: "{color.palette.canvas}"
+    surface.default: "{color.palette.canvas}"
+    surface.raised: "{color.palette.canvas}"
+    text.primary: "{color.palette.ink}"
+    text.secondary: "{color.palette.ink-2}"
+    text.tertiary: "{color.palette.ink-3}"
+    text.link: "{color.palette.primary}"
+    border.default: "{color.palette.line}"
+    border.focus: "{color.palette.primary}"
+    primary.bg: "{color.palette.primary}"
+    primary.fg: "{color.palette.on-primary}"
+typography:
+  family: { primary: "Plus Jakarta Sans" }
+  textStyle:
+    heading-lg: { fontFamily: "Plus Jakarta Sans", fontSize: "24px", fontWeight: 600, lineHeight: 1.2 }
+    body-md: { fontFamily: "Plus Jakarta Sans", fontSize: "15px", fontWeight: 400, lineHeight: 1.5 }
+---
+
+> Migrated from a legacy canvas theme.
+> The palette above is mapped from the original tokens, which are also preserved below.
+
+## Legacy theme tokens
+
+- `--k-color-primary`: `#f8fafc`
+- `--k-color-primary-hover`: `#e2e8f0`
+- `--k-color-secondary`: `#1e293b`
+- `--k-color-bg-page`: `#020617`
+- `--k-color-bg-surface`: `#0f172a`
+- `--k-color-bg-surface-hover`: `#1e293b`
+- `--k-color-text-primary`: `#ffffff`
+- `--k-color-text-secondary`: `#94a3b8`
+- `--k-color-text-muted`: `#64748b`
+- `--k-color-border`: `#1e293b`
+- `--k-color-border-hover`: `#334155`
+- `--k-color-accent`: `#38bdf8`
+- `--k-color-success`: `#22c55e`
+- `--k-color-warning`: `#f59e0b`
+- `--k-color-error`: `#ef4444`
+- `--k-font-family-heading`: `'Plus Jakarta Sans', sans-serif`
+- `--k-font-family-body`: `'Inter', sans-serif`
+- `--k-font-size-xs`: `0.75rem`
+- `--k-font-size-sm`: `0.875rem`
+- `--k-font-size-base`: `1rem`
+- `--k-font-size-lg`: `1.125rem`
+- `--k-font-size-xl`: `1.25rem`
+- `--k-font-size-2xl`: `1.5rem`
+- `--k-font-size-3xl`: `1.875rem`
+- `--k-font-size-4xl`: `2.25rem`
+- `--k-font-size-5xl`: `3rem`
+- `--k-font-weight-normal`: `400`
+- `--k-font-weight-medium`: `500`
+- `--k-font-weight-semibold`: `600`
+- `--k-font-weight-bold`: `700`
+- `--k-spacing-xs`: `0.5rem`
+- `--k-spacing-sm`: `0.75rem`
+- `--k-spacing-md`: `1rem`
+- `--k-spacing-lg`: `1.5rem`
+- `--k-spacing-xl`: `2rem`
+- `--k-spacing-2xl`: `3rem`
+- `--k-spacing-3xl`: `4rem`
+- `--k-radius-sm`: `0.375rem`
+- `--k-radius-md`: `0.5rem`
+- `--k-radius-lg`: `0.75rem`
+- `--k-radius-xl`: `1rem`
+- `--k-radius-full`: `9999px`
+- `--k-shadow-sm`: `0 1px 2px 0 rgba(0, 0, 0, 0.05)`
+- `--k-shadow-md`: `0 4px 6px -1px rgba(0, 0, 0, 0.1), 0 2px 4px -1px rgba(0, 0, 0, 0.06)`
+- `--k-shadow-lg`: `0 10px 15px -3px rgba(0, 0, 0, 0.1), 0 4px 6px -2px rgba(0, 0, 0, 0.05)`
+- `--k-border-width-default`: `1px`
+- `--k-border-width-thick`: `2px`
+
+## Fonts
+
+- Plus Jakarta Sans — https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;600;700&display=swap
+- Inter — https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap

@@ -11,8 +11,13 @@ const ALL_TOOLS = {
     description: 'Read the complete contents of a file from the workspace.',
     execute: async ({ filepath }) => {
       const content = await fileTools.readFile(filepath);
-      agentsMd.appendToAgentsMd('Read', `- \`${filepath}\` (${content.length} chars)`);
-      return `File contents of ${filepath}:\n\`\`\`\n${content}\n\`\`\``;
+      const cleaned = fileTools.cleanContent(content);
+      agentsMd.appendToAgentsMd('Read', `- \`${filepath}\` (${content.length} chars${content.length !== cleaned.length ? `, cleaned: ${cleaned.length} chars` : ''})`);
+      let result = `File contents of ${filepath}:\n\`\`\`\n${cleaned}\n\`\`\``;
+      if (content.length !== cleaned.length) {
+        result += `\n\n[NOTE: Base64 data and raw encoded strings longer than 200 characters have been truncated to prevent hallucination. When editing this file, do not include truncated placeholders in your search/replace target blocks.]`;
+      }
+      return result;
     },
     inputSchema: {
       type: 'object',
@@ -106,7 +111,8 @@ const ALL_TOOLS = {
       if (results.length === 0) return `No matches found for "${pattern}".`;
       let output = `Matches for "${pattern}":\n`;
       for (const r of results) {
-        output += `${r.file}:${r.line}  ${r.content}\n`;
+        const cleanedContent = fileTools.cleanContent(r.content);
+        output += `${r.file}:${r.line}  ${cleanedContent}\n`;
       }
       agentsMd.appendToAgentsMd('Grep Search', `- \`${pattern}\` in \`${include}\` → ${results.length} matches\n  - ${results.slice(0, 10).map(r => `\`${r.file}:${r.line}\``).join(', ')}${results.length > 10 ? `\n  - ... and ${results.length - 10} more` : ''}`);
       return output;
@@ -412,7 +418,7 @@ const ALL_TOOLS = {
   },
   config: {
     name: 'config',
-    description: 'Get or set VS Code / Claw configuration values.',
+    description: 'Get or set VS Code / Rudra configuration values.',
     execute: async ({ action = 'get', key = '', value = '' }) => {
       const vscode = require('vscode');
       try {
@@ -630,6 +636,7 @@ const ALL_TOOLS = {
       } else {
         console.log(`[Feature Extractor] Starting code architectural extraction: ${filepath}`);
         const codeContent = fs.readFileSync(fullPath, 'utf8');
+        const cleanedCode = fileTools.cleanContent(codeContent);
 
         const messages = [
           {
@@ -638,7 +645,7 @@ const ALL_TOOLS = {
           },
           {
             role: 'user',
-            content: `Please perform a professional code feature extraction on the file "${filepath}".\n\nFile Content:\n\`\`\`${ext.slice(1) || 'text'}\n${codeContent}\n\`\`\`\n\nExtract and structure:\n1. Architecture & module exports/imports\n2. Key functions, methods, classes or React/Vue components exported\n3. External libraries/packages imported and dependencies\n4. Database/data models or JSON schemas defined\n5. API endpoints, routes or event handlers registered\n6. UI components & styling systems (Tailwind, Vanilla CSS, inline)\n7. Security & Authentication patterns detected (e.g. JWT, hashing, CORS)\n8. State management, hooks, or environment variables used\n9. Code complexity, architectural design patterns, and recommendations`,
+            content: `Please perform a professional code feature extraction on the file "${filepath}".\n\nFile Content:\n\`\`\`${ext.slice(1) || 'text'}\n${cleanedCode}\n\`\`\`\n\nExtract and structure:\n1. Architecture & module exports/imports\n2. Key functions, methods, classes or React/Vue components exported\n3. External libraries/packages imported and dependencies\n4. Database/data models or JSON schemas defined\n5. API endpoints, routes or event handlers registered\n6. UI components & styling systems (Tailwind, Vanilla CSS, inline)\n7. Security & Authentication patterns detected (e.g. JWT, hashing, CORS)\n8. State management, hooks, or environment variables used\n9. Code complexity, architectural design patterns, and recommendations`,
           },
         ];
 

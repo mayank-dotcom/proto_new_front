@@ -2,10 +2,25 @@ const { PORTED_COMMANDS } = require('./commands');
 const { ALL_TOOLS } = require('../tools');
 const { SubAgentType, getAllowedTools } = require('../agents/subagents');
 const { getCommandGraph } = require('./command_graph');
+const fs = require('fs');
+const path = require('path');
+
+function getLocalSkills() {
+  try {
+    const extPath = path.dirname(require.resolve('../package.json'));
+    const skillsDir = path.join(extPath, 'skills');
+    if (!fs.existsSync(skillsDir)) return [];
+    return fs.readdirSync(skillsDir).filter(d =>
+      fs.statSync(path.join(skillsDir, d)).isDirectory()
+    );
+  } catch {
+    return [];
+  }
+}
 
 function buildSystemInitMessage() {
   const graph = getCommandGraph();
-  const sections = ['# Claw Code — System Init\n'];
+  const sections = ['# Rudra Code — System Init\n'];
 
   sections.push('## Commands');
   const byCategory = graph.categories;
@@ -26,9 +41,16 @@ function buildSystemInitMessage() {
     sections.push(`  - ${type}: ${tools.length} tools`);
   }
 
+  const skills = getLocalSkills();
+  if (skills.length > 0) {
+    sections.push('\n## Skills');
+    sections.push('  Available skills (use `skill(action="list")` to list all, `skill(action="load", skill_name="<name>")` to load):');
+    skills.forEach(s => sections.push(`    - ${s}`));
+  }
+
   sections.push('\n## Subsystems');
   sections.push('  runtime, commands, tools, permissions, sessions, agents');
-  sections.push('  plugins (mirrored), skills (mirrored), mcp (mirrored)');
+  sections.push('  plugins (mirrored), skills (local), mcp (mirrored)');
 
   return sections.join('\n');
 }

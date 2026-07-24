@@ -1,0 +1,18 @@
+{
+  "sessionId": "session_1782990803033",
+  "messages": [
+    {
+      "role": "user",
+      "content": "yo",
+      "timestamp": 1782990811281
+    },
+    {
+      "role": "assistant",
+      "content": "I'll help you explore or interact with the workspace. What would you like me to do? For example:\n\n1. List files in the workspace\n2. Search for specific files or content\n3. Read a particular file\n4. Explore the project structure\n5. Execute a read-only command\n\nLet me know which action you'd like me to perform.",
+      "timestamp": 1782990816982
+    }
+  ],
+  "inputTokens": 0,
+  "outputTokens": 0,
+  "savedAt": 1782990817544
+}

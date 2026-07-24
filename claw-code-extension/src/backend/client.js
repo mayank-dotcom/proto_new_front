@@ -6,7 +6,7 @@ const DEFAULT_MODEL = 'deepseek/deepseek-chat';
 function getServerUrl() {
   const vscode = require('vscode');
   const config = vscode.workspace.getConfiguration('claw');
-  let url = config.get('serverUrl') || 'https://rudra-omniverse-2-0.onrender.com';
+  let url = config.get('serverUrl') || 'https://rudranex.com';
   url = url.trim().replace(/\/+$/, '');
   if (!url.endsWith('/api/v1')) {
     url = url + '/api/v1';
@@ -17,27 +17,26 @@ function getServerUrl() {
 function getServerBaseUrl() {
   const vscode = require('vscode');
   const config = vscode.workspace.getConfiguration('claw');
-  let url = config.get('serverUrl') || 'https://rudra-omniverse-2-0.onrender.com';
+  let url = config.get('serverUrl') || 'https://rudranex.com';
   url = url.trim().replace(/\/+$/, '');
   url = url.replace(/\/api\/v1\/?$/, '');
   return url;
 }
-
-const SAMPLE_API_KEY = 'rx_894d559e933f2593e8dd4437050a4adc';
 
 function getApiKey() {
   const vscode = require('vscode');
   const config = vscode.workspace.getConfiguration('claw');
   let key = config.get('apiKey') || '';
   key = key.trim();
-  if (!key) {
-    key = SAMPLE_API_KEY;
-  }
   return key;
 }
 
-function makeRequest(urlStr, method, headers, body, timeoutMs = 30000) {
+function makeRequest(urlStr, method, headers, body, timeoutMs = 30000, _redirectCount = 0) {
   return new Promise((resolve, reject) => {
+    if (_redirectCount > 5) {
+      reject(new Error('Too many redirects'));
+      return;
+    }
     try {
       const parsedUrl = new URL(urlStr);
       const client = parsedUrl.protocol === 'https:' ? https : http;
@@ -47,6 +46,7 @@ function makeRequest(urlStr, method, headers, body, timeoutMs = 30000) {
         path: parsedUrl.pathname + parsedUrl.search,
         method,
         headers,
+        rejectUnauthorized: false,
       };
       if (body) options.headers['Content-Length'] = Buffer.byteLength(typeof body === 'string' ? body : JSON.stringify(body));
       
@@ -63,6 +63,9 @@ function makeRequest(urlStr, method, headers, body, timeoutMs = 30000) {
           if (res.statusCode >= 200 && res.statusCode < 300) {
             try { resolve(JSON.parse(data)); }
             catch (e) { resolve(data); }
+          } else if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+            const redirectUrl = new URL(res.headers.location, urlStr).toString();
+            makeRequest(redirectUrl, method, headers, body, timeoutMs, _redirectCount + 1).then(resolve).catch(reject);
           } else {
             try {
               const errData = JSON.parse(data);
@@ -83,7 +86,7 @@ function makeRequest(urlStr, method, headers, body, timeoutMs = 30000) {
 
 async function chatCompletion({ messages, model, tools, signal, onToken }) {
   const apiKey = getApiKey();
-  if (!apiKey) throw new Error('NO_API_KEY: Connect your account first. Use "Claw: Connect Account" or click the "Connect" button.');
+  if (!apiKey) throw new Error('NO_API_KEY: Connect your account first. Use "Rudra: Connect Account" or click the "Connect" button.');
 
   const serverUrl = getServerUrl();
   const url = `${serverUrl}/chat/completions`;
@@ -91,7 +94,7 @@ async function chatCompletion({ messages, model, tools, signal, onToken }) {
   const headers = {
     'Content-Type': 'application/json',
     'x-api-key': apiKey,
-    'User-Agent': 'ClawCode/1.0',
+    'User-Agent': 'RudraCode/1.0',
   };
 
   let modelToUse = model;
@@ -119,10 +122,16 @@ async function chatCompletion({ messages, model, tools, signal, onToken }) {
     modelToUse = 'openai/gpt-4o-mini';
   }
 
+  const vscode = require('vscode');
+  const config = vscode.workspace.getConfiguration('claw');
+  const tempVal = config.get('temperature');
+  const temperature = typeof tempVal === 'number' ? tempVal : 0.2;
+
   const body = {
     model: modelToUse,
     messages,
     stream: !!onToken,
+    temperature,
   };
 
   if (tools && tools.length > 0) {
@@ -142,7 +151,7 @@ async function chatCompletion({ messages, model, tools, signal, onToken }) {
   }
 
   console.log(`[claw] chatCompletion: calling makeRequest (non-streaming)`);
-  const result = await makeRequest(url, 'POST', headers, encodedPayload, 180000);
+  const result = await makeRequest(url, 'POST', headers, encodedPayload, 300000);
   console.log(`[claw] chatCompletion: makeRequest done`, result ? (result.content ? result.content.slice(0, 50) : (result.choices ? 'has choices' : 'no content')) : 'null');
   return result;
 }
@@ -159,6 +168,7 @@ function streamChatCompletion(url, headers, bodyStr, signal, onToken) {
         path: parsedUrl.pathname + parsedUrl.search,
         method: 'POST',
         headers,
+        rejectUnauthorized: false,
       };
       headers['Content-Length'] = Buffer.byteLength(bodyStr);
 
@@ -166,8 +176,8 @@ function streamChatCompletion(url, headers, bodyStr, signal, onToken) {
       let connectionTimeout = setTimeout(() => {
         aborted = true;
         req.destroy();
-        reject(new Error('Connection timeout: Failed to connect to server within 180 seconds.'));
-      }, 180000);
+        reject(new Error('Connection timeout: Failed to connect to server within 300 seconds.'));
+      }, 300000);
 
       if (signal) {
         if (signal.aborted) {
@@ -199,8 +209,8 @@ function streamChatCompletion(url, headers, bodyStr, signal, onToken) {
           let responseTimeout = setTimeout(() => {
             aborted = true;
             req.destroy();
-            reject(new Error('Inactivity timeout: No tokens received from server for 180 seconds.'));
-          }, 180000);
+            reject(new Error('Inactivity timeout: No tokens received from server for 300 seconds.'));
+          }, 300000);
 
           res.on('data', (chunk) => {
             if (aborted) return;
@@ -208,8 +218,8 @@ function streamChatCompletion(url, headers, bodyStr, signal, onToken) {
             responseTimeout = setTimeout(() => {
               aborted = true;
               req.destroy();
-              reject(new Error('Inactivity timeout: No tokens received from server for 180 seconds.'));
-            }, 180000);
+              reject(new Error('Inactivity timeout: No tokens received from server for 300 seconds.'));
+            }, 300000);
 
             buffer += chunk.toString();
             const lines = buffer.split('\n');
@@ -272,8 +282,8 @@ function streamChatCompletion(url, headers, bodyStr, signal, onToken) {
           let responseTimeout = setTimeout(() => {
             aborted = true;
             req.destroy();
-            reject(new Error('Inactivity timeout: No response received from server for 180 seconds.'));
-          }, 180000);
+            reject(new Error('Inactivity timeout: No response received from server for 300 seconds.'));
+          }, 300000);
 
           let data = '';
           res.on('data', (chunk) => {
@@ -282,8 +292,8 @@ function streamChatCompletion(url, headers, bodyStr, signal, onToken) {
             responseTimeout = setTimeout(() => {
               aborted = true;
               req.destroy();
-              reject(new Error('Inactivity timeout: No response received from server for 180 seconds.'));
-            }, 180000);
+              reject(new Error('Inactivity timeout: No response received from server for 300 seconds.'));
+            }, 300000);
             data += chunk;
           });
           res.on('end', () => {
@@ -339,24 +349,11 @@ async function checkApiKey() {
   const apiKey = getApiKey();
   if (!apiKey) return null;
 
-  // Dev fallback: return mock profile for sample key
-  if (apiKey === SAMPLE_API_KEY) {
-    console.log('[claw] Using sample API key — returning mock profile');
-    return {
-      name: 'Dev User',
-      role: 'developer',
-      plan_name: 'Pro',
-      plan_id: 2,
-      tokens_remaining: 99999,
-      is_institutional: false,
-    };
-  }
-
   const baseUrl = getServerBaseUrl();
   try {
     const result = await makeRequest(`${baseUrl}/api/v1/user/profile`, 'GET', {
       'x-api-key': apiKey,
-      'User-Agent': 'ClawCode/1.0',
+      'User-Agent': 'RudraCode/1.0',
     }, null, 45000);
     if (result && result.success && result.user) {
       return result.user;

@@ -1,4 +1,3 @@
-const { createWorker } = require('tesseract.js');
 const path = require('path');
 const os = require('os');
 const fs = require('fs');
@@ -121,6 +120,7 @@ async function runOcrLocal(imageInput) {
   const cachePath = getOcrCachePath();
   console.log(`[OCR] Initializing Tesseract worker with cachePath: ${cachePath}`);
 
+  const { createWorker } = require('tesseract.js');
   const worker = await createWorker('eng', 1, {
     cachePath: cachePath,
     cacheMethod: 'write',

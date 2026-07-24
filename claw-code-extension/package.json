@@ -1,10 +1,10 @@
 {
-  "name": "claw-code",
-  "displayName": "Claw Code",
-  "description": "AI coding agent with multiple specialized agents — Audit, Explain, Implement, and more. Powered by Rudranex Omniverse.",
-  "version": "0.1.0",
-  "publisher": "clawcode",
-  "icon": "logo.png",
+  "name": "rudra-coder",
+  "displayName": "Rudra Coder",
+  "description": "AI coding agent with multiple specialized agents — Audit, Explain, Implement, and more. Powered by Rudra Omniverse.",
+  "version": "0.2.9",
+  "publisher": "rudra-omniverse",
+  "icon": "public/dark.png",
   "engines": {
     "vscode": "^1.85.0"
   },
@@ -27,41 +27,41 @@
     "commands": [
       {
         "command": "claw.openChat",
-        "title": "Claw: Open AI Chat Panel"
+        "title": "Rudra: Open AI Chat Panel"
       },
       {
         "command": "claw.fixCode",
-        "title": "Claw: Fix Selected Code",
+        "title": "Rudra: Fix Selected Code",
         "icon": "$(wrench)"
       },
       {
         "command": "claw.debugCode",
-        "title": "Claw: Debug Selected Code",
+        "title": "Rudra: Debug Selected Code",
         "icon": "$(bug)"
       },
       {
         "command": "claw.switchAgent",
-        "title": "Claw: Switch Agent Mode",
+        "title": "Rudra: Switch Agent Mode",
         "icon": "$(symbol-method)"
       },
       {
         "command": "claw.connectAccount",
-        "title": "Claw: Connect Account",
+        "title": "Rudra: Connect Account",
         "icon": "$(link)"
       },
       {
         "command": "claw.checkConnection",
-        "title": "Claw: Check Account Connection",
+        "title": "Rudra: Check Account Connection",
         "icon": "$(check)"
       },
       {
         "command": "claw.showProfile",
-        "title": "Claw: Show Profile",
+        "title": "Rudra: Show Profile",
         "icon": "$(account)"
       },
       {
         "command": "claw.sendProblemsToRudra",
-        "title": "Claw: Send Problems to Rudra",
+        "title": "Rudra: Send Problems to Rudra",
         "icon": "$(error)"
       }
     ],
@@ -103,8 +103,8 @@
       "activitybar": [
         {
           "id": "claw-sidebar",
-          "title": "Claw Code",
-          "icon": "$(symbol-method)"
+          "title": "Rudra Code",
+          "icon": "public/dark_icon.svg"
         }
       ]
     },
@@ -113,7 +113,7 @@
         {
           "type": "webview",
           "id": "claw.chatView",
-          "name": "Claw Chat"
+          "name": "Rudra Chat"
         },
         {
           "type": "webview",
@@ -123,11 +123,11 @@
       ]
     },
     "configuration": {
-      "title": "Claw Code",
+      "title": "Rudra Code",
       "properties": {
         "claw.serverUrl": {
           "type": "string",
-          "default": "https://rudra-omniverse-2-0.onrender.com",
+          "default": "https://rudranex.com",
           "description": "Base URL of the Rudranex backend server API."
         },
         "claw.apiKey": {
@@ -173,9 +173,11 @@
   "devDependencies": {
     "@types/node": "^26.0.0",
     "@types/vscode": "^1.85.0",
+    "@vscode/vsce": "^3.9.2",
     "esbuild": "^0.21.0"
   },
   "dependencies": {
+    "mongodb": "^6.12.0",
     "playwright": "^1.61.1",
     "tesseract.js": "^7.0.0"
   }

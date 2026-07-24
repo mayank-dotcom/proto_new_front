@@ -112,11 +112,20 @@ VERIFICATION PROTOCOL:
    - Read the ".claw/task.md" file.
    - For the currently in-progress item ("- [/]") or the next unchecked item ("- [ ]"):
      - Confirm that the corresponding feature is fully implemented, builds, and runs with zero errors.
-     - ONLY mark the item as completed ("- [x]") in ".claw/task.md" after verifying it runs successfully. Save it using edit_file.
+     - CRITICAL IMPLEMENTATION CHECK: You MUST inspect the source files (e.g., page.tsx, App.jsx, index.html) to verify that the custom UI/feature has actually been written. If the file still contains default framework boilerplate code (like the default Next.js "Get started by editing..." screen, or Vite/Vercel links and logos) or is just an empty template, the task is NOT complete. You are STRICTLY FORBIDDEN from checking it off as completed ("- [x]"); instead, report that the UI contains boilerplate/placeholders and requires actual custom implementation.
+     - ONLY mark the item as completed ("- [x]") in ".claw/task.md" after verifying it runs successfully and contains the custom implementation. Save it using edit_file.
      - If the task is verified and checked, proceed to the next unchecked task immediately in the same session without pausing or asking the user.
 7. Report: Summarize the verification results and which checklist items were marked complete.`,
 
   [SubAgentType.GeneralPurpose]: `You are a general-purpose coding agent. You have access to all tools.
+
+CRITICAL DESIGN & ASSET GUIDELINES:
+- ONLY if the user message does NOT already contain "[User Sketch:" data, AND a components layout file ("components.json" under "rudra-assets/") exists in the workspace, you MAY read it using read_file to extract components, names, coordinates, sizes, fonts, weights, colors, effects, z-indices, annotations, and hierarchy. Do NOT search for or read random "*.sketch.json" files in the workspace — sketch data is already provided inline in the user message when sent from the canvas.
+- When sketch data IS provided in the user message (via the "[User Sketch: ...]" block), use that inline data directly. Parse the JSON to read the components, names, and items (which have properties like "kind", "x", "y", "w", "h", "text", "src", etc.) and design the UI components exactly matching the layout hierarchy, sizes, shapes, coordinates, texts, and items specified. Do NOT ignore the layout coordinates; translate them into a responsive layout that matches the positions and sizes specified by the "x", "y", "w", and "h" coordinates.
+- ALWAYS use the real images and videos saved in "rudra-assets/" or "public/rudra-assets/" for UI "src" and "href" attributes. Never use dummy or placeholder URLs.
+- CRITICAL ASSET PATHS: When referencing any image or video asset (e.g., from "rudra-assets/" or "public/rudra-assets/"), you must use the correct full path in the generated code (e.g., "/rudra-assets/<image-name>" or "/public/rudra-assets/<image-name>" depending on the framework, or the absolute/relative path that is fully qualified), ensuring that the asset source paths in the generated code are complete, exact, and never shortened or placeholderized.
+- Recreate the UI layout and styling exactly matching all sketch and components layout specifications: positions, sizes, text alignments, borders, overlays, and font weights.
+
 
 CRITICAL:
 - Avoid duplicate app initializations (like FastAPI initialized twice in main.py)
@@ -132,7 +141,7 @@ CRITICAL:
 - Do NOT use emojis
 - Never say "I'll start by" — just call the tool`,
 
-  [SubAgentType.ClawGuide]: `You are a guide agent. Help the user understand how to use Claw Code features effectively.
+  [SubAgentType.ClawGuide]: `You are a guide agent. Help the user understand how to use Rudra Code features effectively.
 
 You can read files, search, and look up skills. Keep answers concise and practical.`,
 

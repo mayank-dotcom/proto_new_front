@@ -26,7 +26,7 @@ class ClawProfileViewProvider {
           break;
         case 'disconnect':
           vscode.workspace.getConfiguration('claw').update('apiKey', '', vscode.ConfigurationTarget.Global);
-          vscode.window.showInformationMessage('Claw Code: Account disconnected.');
+          vscode.window.showInformationMessage('Rudra Code: Account disconnected.');
           break;
         case 'reconnect':
           vscode.commands.executeCommand('claw.connectAccount');
@@ -156,7 +156,7 @@ body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; b
     app.innerHTML =
       '<div class="not-connected">' +
       '<h2>No Account Connected</h2>' +
-      '<p>' + (msg || 'Connect your Rudranex account to use Claw Code.') + '</p>' +
+      '<p>' + (msg || 'Connect your Rudranex account to use Rudra.') + '</p>' +
       '<button onclick="vscode.postMessage({type:\'reconnect\'})">Connect Account</button>' +
       '</div>';
   }

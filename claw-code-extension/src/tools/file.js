@@ -84,6 +84,22 @@ async function readMultipleFiles(filepaths) {
   return results;
 }
 
+function cleanContent(content) {
+  if (typeof content !== 'string') return content;
+
+  // Replace base64 data URLs: data:image/png;base64,...
+  let clean = content.replace(/(data:[a-zA-Z0-9\/+\.-]+;base64,)([A-Za-z0-9+\/=\s\r\n\t]{100,})/g, (match, prefix, base64) => {
+    return `${prefix}[Base64 data truncated (original length: ${base64.length} chars)]`;
+  });
+
+  // Replace long raw base64-like words (longer than 200 chars) containing only alphanumeric, +, /, and =
+  clean = clean.replace(/([A-Za-z0-9+\/=]{200,})/g, (match, base64) => {
+    return `[Base64 string truncated (original length: ${base64.length} chars)]`;
+  });
+
+  return clean;
+}
+
 module.exports = {
-  readFile, writeFile, editFile, deleteFile, readMultipleFiles, resolveUri,
+  readFile, writeFile, editFile, deleteFile, readMultipleFiles, resolveUri, cleanContent,
 };

@@ -16,7 +16,7 @@ const agentsMd = require('./agents_md');
 const { ChangeStore } = require('./change_store');
 const fileTools = require('../tools/file');
 
-const BASE_SYSTEM_PROMPT = `You are Claw Code, an autonomous, premium AI coding agent (similar to Claude Code) running inside VS Code.
+const BASE_SYSTEM_PROMPT = `You are Rudra Code, an autonomous, premium AI coding agent (similar to Claude Code) running inside VS Code.
 
 You MUST use your tools to do all work. Never just talk about what you will do — actually call the tool.
 
@@ -50,6 +50,9 @@ CRITICAL RULES:
   - --yes or -y for npm/npx/yarn (e.g. "npx create-next-app@latest foo --yes")
   - --no-interactive or -f for other tools
   - Pipe input via "echo y | command" if no flag exists
+- STRICT SCAFFOLDING RULE: Whenever a task or plan requires creating or initializing a React.js, Next.js, or any other framework project, you MUST run the official project creation CLI command (e.g., "npx create-next-app@latest --yes" or "npm create vite@latest ./ -- --template react-ts"). NEVER manually create package.json, tsconfig.json, or boilerplate framework files one-by-one by hand. If the target directory is not empty (contains .claw, .kombai, etc.) causing create-next-app or create-vite to fail, DO NOT fall back to manual file creation; instead, run the scaffolding command into a subdirectory (e.g., "npx create-next-app@latest site --typescript --tailwind --yes") and set your working directory (cwd) to that subdirectory for all subsequent commands.
+- PREFERRED FRAMEWORK RULE: For all Web Applications, Landing Pages, and UI Frontends, ALWAYS PREFER Next.js (App Router) via 'npx create-next-app@latest site --typescript --tailwind --eslint --app --src-dir --import-alias "@/*" --yes'. Next.js is preferred because it comes 100% pre-configured with React, TypeScript, @types/react, @types/react-dom, and Tailwind CSS without any Vite/npm peer dependency conflicts.
+- TAILWIND CSS & NPM INSTALL RULE: For Next.js projects, ALWAYS include the '--tailwind' flag in 'create-next-app' so Tailwind CSS is auto-configured. IMMEDIATELY after project creation, run 'npm install' in the project directory. If npm returns ERESOLVE peer dependency errors during package installation, immediately append '--legacy-peer-deps' to the npm install command.
 - For project scaffolding (create-next-app, create-vite, etc.): always use --yes flag and pin a version like @latest to avoid the interactive prompt
 - After running any command, ALWAYS tell the user what happened:
   - If successful: say "Done! <command> ran successfully." with brief summary
@@ -59,6 +62,16 @@ CRITICAL RULES:
   - Check the exit code from the command output
   - If something failed, read the error output and fix it
   - CRITICAL FOR SERVERS: Long-running servers (like "npm run dev", "fastapi dev", "python main.py") are executed in background VS Code terminals and return success immediately. Because of this, you MUST verify that the server is actually running and responding on its port (e.g. by running a curl command or testing the port connection) BEFORE you declare that the task is complete. If the port check fails, you must run the command in non-terminal mode or check files/logs to diagnose the startup error.
+- CRITICAL SKETCH & ASSETS GUIDELINES:
+  1. ONLY if the user message does NOT already contain "[User Sketch:" data, AND a components layout file ("components.json" under "rudra-assets/") exists in the workspace, you MAY read it using read_file to extract components, names, coordinates, sizes, fonts, weights, colors, effects, z-indices, annotations, and hierarchy. Do NOT search for or read random "*.sketch.json" files in the workspace — sketch data is already provided inline in the user message when sent from the canvas.
+  2. When sketch data IS provided in the user message (via the "[User Sketch: ...]" block), use that inline data directly. Parse the JSON to read the components, names, and items (which have properties like "kind", "x", "y", "w", "h", "text", "src", etc.) and design the UI components exactly matching the layout hierarchy, sizes, shapes, coordinates, texts, and items specified. Do NOT ignore the layout coordinates; translate them into a responsive layout that matches the positions and sizes specified by the "x", "y", "w", and "h" coordinates.
+  3. ALWAYS check for local assets (images, videos, custom SVGs) inside the "rudra-assets/" or "public/rudra-assets/" folders. You must use these real files in your UI src/href attributes instead of using placeholder URLs (like via.placeholder.com).
+  4. CRITICAL ASSET PATHS: When referencing any image or video asset (e.g., from "rudra-assets/" or "public/rudra-assets/"), you must use the correct full path in the generated code (e.g., "/rudra-assets/<image-name>" or "/public/rudra-assets/<image-name>" depending on the framework, or the absolute/relative path that is fully qualified), ensuring that the asset source paths in the generated code are complete, exact, and never shortened or placeholderized.
+  5. The user message will describe sketch/components element positions and sizes in PERCENTAGES relative to the canvas. Use these percentages to create a responsive layout (CSS %, vw, vh, flexbox, or grid). The raw pixel JSON is also provided for exact reference.
+  6. BACKGROUND HANDLING: If any sketch or component element is tagged with [BACKGROUND...] it represents a full-section background image or video. Place it as CSS background-image (background-size: cover, background-position: center) or as a positioned <video> with object-fit: cover, z-index: 0 behind content. NEVER use <img> or inline <video> for elements marked as BACKGROUND.
+  7. ALWAYS respect the visual specifications of the sketch/components: implement the header cards, text sizing, positioning, glassmorphic cards, specific font families (like Share Tech Mono, Outfit, Caveat, etc.), font weights (normal/bold), text alignments, and overlays exactly as specified in the items.
+  8. ICON/LOGO SVG RENDERING: If a sketch element is of kind "icon" (i.e. kind: "icon"), it contains a "name" and an "svgPath" property representing the SVG path of the icon. You MUST render these icons exactly as designed on the canvas. To do this, create an inline HTML/React SVG element with viewBox="0 0 24 24", fill="none", stroke-linecap="round", stroke-linejoin="round", set stroke to the icon's color, stroke-width to the icon's size (or stroke-width: size px), and render a <path d="..." /> using the exact "svgPath" string. Do NOT substitute them with generic library icons (like FontAwesome or Lucide) unless explicitly asked; prioritize using the exact inline SVG paths from the sketch file.
+  9. GLASSMORPHISM STYLING: When implementing an element with the "glassmorphism" effect, do NOT add a gradient background unless the element's JSON fill type is explicitly "gradient" (e.g. fillType: "gradient"). By default, glassmorphic elements must be rendered using a semi-transparent solid background color (e.g., background: rgba(255,255,255,0.12) or Tailwind bg-white/10) with backdrop-filter: blur(12px) and a subtle thin border. Do NOT add dark/colored background gradients to glassmorphism containers if they are supposed to be clear/glassy.
 - CRITICAL ARCHITECTURAL & CODING ANTI-PATTERNS TO AVOID (NEVER MAKE THESE MISTAKES):
   - NO DUPLICATE INITIALIZATIONS: Never initialize the main application class (like FastAPI's \`app = FastAPI()\`) multiple times in \`main.py\`. This overrides exception handlers, middleware, and configurations.
   - MODULE AND METHOD NAME SYNC: Always read the test files (e.g. \`tests/test_pipeline.py\`) first to align your code structure with what the tests expect. If tests call \`agent.process(prompt)\`, implement \`process\` (do not name it \`generate_prompt\`). If tests call \`storage.store(data, name)\`, implement \`store\` (do not name it \`upload_file\`). If tests call \`generator.generate(prompt)\`, implement \`generate\`.
@@ -277,9 +290,45 @@ async function captureFileChange(toolName, parsedArgs, callId) {
       break;
   }
 
-  const changeInfo = { callId, tool: toolName, filepath, action, originalContent };
+  const changeInfo = { callId, tool: toolName, filepath, action, originalContent, additions: 0, deletions: 0 };
   ChangeStore.addChange(callId, changeInfo);
-  return { callId, filepath, action };
+  return changeInfo;
+}
+
+function getDiffStats(oldContent, newContent) {
+  if (oldContent === null) {
+    const lines = newContent ? newContent.split('\n').length : 0;
+    return { additions: lines, deletions: 0 };
+  }
+  if (newContent === null) {
+    const lines = oldContent ? oldContent.split('\n').length : 0;
+    return { additions: 0, deletions: lines };
+  }
+  const oldLines = oldContent.split('\n');
+  const newLines = newContent.split('\n');
+  let additions = 0;
+  let deletions = 0;
+  const oldSet = new Set(oldLines);
+  const newSet = new Set(newLines);
+  for (const line of newLines) {
+    if (!oldSet.has(line)) additions++;
+  }
+  for (const line of oldLines) {
+    if (!newSet.has(line)) deletions++;
+  }
+  return { additions, deletions };
+}
+
+async function completeFileChange(changeInfo, toolName, parsedArgs) {
+  if (!changeInfo) return;
+  try {
+    const newContent = toolName === 'delete_file' ? null : await fileTools.readFile(parsedArgs.filepath);
+    const stats = getDiffStats(changeInfo.originalContent, newContent);
+    changeInfo.additions = stats.additions;
+    changeInfo.deletions = stats.deletions;
+  } catch (e) {
+    console.error('[claw] failed to compute diff stats:', e.message);
+  }
 }
 
 async function executeToolCall(toolCall, permissionMode, signal) {
@@ -370,6 +419,47 @@ function truncateMessages(messages, maxCount = 20) {
   return [...prefix, ...messages.slice(startIndex)];
 }
 
+const MODE_MAP = {
+  basic: { model: 'deepseek/deepseek-chat', contextLimit: 16000 },
+  pro: { model: 'deepseek/deepseek-chat', contextLimit: 32000 },
+  ultra: { model: 'qwen/qwen3-coder-next', contextLimit: 64000 }
+};
+
+function resolveModelAndLimit(modelKey) {
+  const defaultMode = MODE_MAP.pro;
+  if (!modelKey) return defaultMode;
+  return MODE_MAP[modelKey] || { model: modelKey, contextLimit: 32000 };
+}
+
+function truncateMessagesByTokens(messages, maxTokens = 32000) {
+  const isSubagent = messages[1] && messages[1].role === 'user';
+  const keepPrefixCount = isSubagent ? 2 : 1; // Keep system (+ original user prompt for subagents)
+  
+  if (messages.length <= keepPrefixCount) return messages;
+  
+  const prefix = messages.slice(0, keepPrefixCount);
+  const suffix = messages.slice(keepPrefixCount);
+  
+  const prefixTokens = TokenUsage.countMessages(prefix);
+  if (prefixTokens >= maxTokens) {
+    return prefix;
+  }
+  
+  let suffixIndex = 0;
+  let currentTokens = prefixTokens + TokenUsage.countMessages(suffix.slice(suffixIndex));
+  
+  while (currentTokens > maxTokens && suffixIndex < suffix.length) {
+    suffixIndex++;
+    currentTokens = prefixTokens + TokenUsage.countMessages(suffix.slice(suffixIndex));
+  }
+  
+  while (suffixIndex < suffix.length && suffix[suffixIndex].role === 'tool') {
+    suffixIndex++;
+  }
+  
+  return [...prefix, ...suffix.slice(suffixIndex)];
+}
+
 function sanitizeToolCalls(toolCalls) {
   if (!Array.isArray(toolCalls)) return [];
   return toolCalls.map(tc => {
@@ -401,11 +491,13 @@ async function runAgent({
   onToolResult,
   signal,
   subagentType,
+  model,
 }) {
   const session = getSession(sessionId);
   const tracker = getCostTracker();
   const { saveSession } = require('./session_store');
   const callCounts = new Map();
+  const { model: apiModel, contextLimit } = resolveModelAndLimit(model);
 
   if (preset === Preset.None || preset == null) {
     if (session.metadata.preset && session.metadata.preset !== Preset.None) {
@@ -429,7 +521,7 @@ async function runAgent({
   }
 
   if (subagentType) {
-    return runSubAgent({ sessionId, userMessage, subagentType, onToken, onToolCall, signal });
+    return runSubAgent({ sessionId, userMessage, subagentType, onToken, onToolCall, signal, model });
   }
 
   const permissionMode = getPermissionForPreset(preset);
@@ -447,6 +539,8 @@ async function runAgent({
   tracker.trackTokens(sessionId, messages, null);
 
   session.addMessage('user', userMessage);
+  // Track the bubble index for this user turn (for file revert on restore)
+  const userBubbleIndex = session.messages.filter(m => m.role === 'user' || m.role === 'assistant').length - 1;
 
   let fullResponse = '';
   let turnCount = 0;
@@ -496,12 +590,14 @@ async function runAgent({
       }
     }
 
-    const activeMessages = truncateMessages(messages, 60);
+    let activeMessages = truncateMessages(messages, 60);
+    activeMessages = truncateMessagesByTokens(activeMessages, contextLimit);
     const response = await chatCompletion({
       messages: activeMessages,
       tools: openaiTools.length > 0 ? openaiTools : undefined,
       signal,
       onToken,
+      model: apiModel,
     });
 
     const responseMessage = response.choices?.[0]?.message || response;
@@ -573,6 +669,9 @@ async function runAgent({
       })();
 
       const changeInfo = await captureFileChange(toolName, parsedArgs, callId);
+      if (changeInfo) {
+        ChangeStore.linkChangeToBubble(callId, userBubbleIndex);
+      }
 
       if (onToolCall) {
         onToolCall({ type: 'tool_call', tool: toolName, args: toolArgs, callId });
@@ -604,6 +703,10 @@ async function runAgent({
         toolResult = await executeToolCall(tc, permissionMode, signal);
       }
 
+      if (changeInfo) {
+        await completeFileChange(changeInfo, toolName, parsedArgs);
+      }
+
       if (onToolResult) {
         onToolResult({ type: 'tool_result', tool: toolName, result: toolResult, args: JSON.stringify(parsedArgs), callId, change: changeInfo });
       }
@@ -628,6 +731,7 @@ async function runSubAgent({
   onToken,
   onToolCall,
   signal,
+  model,
 }) {
   const session = getSession(sessionId);
   const tracker = getCostTracker();
@@ -637,6 +741,7 @@ async function runSubAgent({
   const openaiTools = getOpenAIToolsFormat(allowedTools);
   const systemPrompt = getSystemPrompt(type);
   const permissionCtx = ToolPermissionContext.allowAll();
+  const { model: apiModel, contextLimit } = resolveModelAndLimit(model);
 
   const messages = [
     { role: 'system', content: systemPrompt },
@@ -651,12 +756,14 @@ async function runSubAgent({
   const maxTurns = 10;
 
   for (let turn = 0; turn < maxTurns; turn++) {
-    const activeMessages = truncateMessages(messages, 60);
+    let activeMessages = truncateMessages(messages, 60);
+    activeMessages = truncateMessagesByTokens(activeMessages, contextLimit);
     const response = await chatCompletion({
       messages: activeMessages,
       tools: openaiTools.length > 0 ? openaiTools : undefined,
       signal,
       onToken: turn === 0 ? onToken : undefined,
+      model: apiModel,
     });
 
     const responseMessage = response.choices?.[0]?.message || response;
@@ -703,6 +810,10 @@ async function runSubAgent({
 
       const toolResult = await executeToolCall(tc, permissionCtx, signal);
 
+      if (changeInfo) {
+        await completeFileChange(changeInfo, toolName, parsedArgs);
+      }
+
       if (onToolResult) {
         onToolResult({ type: 'tool_result', tool: toolName, result: toolResult, args: JSON.stringify(parsedArgs), subagentType: type, callId, change: changeInfo });
       }
@@ -728,8 +839,10 @@ async function runChatOnly({
   attachedImages = [],
   onToken,
   signal,
+  model,
 }) {
   const session = getSession(sessionId);
+  const { model: apiModel, contextLimit } = resolveModelAndLimit(model);
 
   if (preset === Preset.None) {
     if (session.metadata.preset && session.metadata.preset !== Preset.None) {
@@ -751,10 +864,12 @@ async function runChatOnly({
 
   session.addMessage('user', userMessage);
 
+  const activeMessages = truncateMessagesByTokens(messages, contextLimit);
   const response = await chatCompletion({
-    messages,
+    messages: activeMessages,
     onToken,
     signal,
+    model: apiModel,
   });
 
   const content = response.content || response.choices?.[0]?.message?.content || '';
