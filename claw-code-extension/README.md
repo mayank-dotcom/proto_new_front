@@ -20,9 +20,13 @@
 
 ## Screenshots
 
-![Rudra Chat Panel](https://raw.githubusercontent.com/mayank-dotcom/proto_new_front/main/claw-code-extension/image.png)
+![Rudra Chat Panel](https://raw.githubusercontent.com/mayank-dotcom/proto_new_front/main/claw-code-extension/extension1.png)
 
 *Rudra Chat — AI-powered code assistant right in your sidebar*
+
+![Canvas to Code](https://raw.githubusercontent.com/mayank-dotcom/proto_new_front/main/claw-code-extension/extension2.png)
+
+*Rudra Canvas — Send a sketch and watch Rudra build your UI automatically*
 
 ---
 
@@ -93,9 +97,3 @@ Draw a UI sketch on the **Rudra Canvas**, attach it to your chat, and the **Fron
 | `web_fetch` / `web_search` | Live web research for docs and references |
 | `agent` | Spawn sub-agents (Plan, Explore, Verify, Frontend, OCR, etc.) |
 | `todo_write` | Manage task checklists in `.claw/task.md` |
-
----
-
-## License
-
-MIT — Built by [Rudra Omniverse](https://rudranex.com)
