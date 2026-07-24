@@ -4,6 +4,11 @@
   "description": "AI coding agent with multiple specialized agents — Audit, Explain, Implement, and more. Powered by Rudra Omniverse.",
   "version": "0.2.9",
   "publisher": "rudra-omniverse",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/mayank-dotcom/proto_new_front.git",
+    "directory": "claw-code-extension"
+  },
   "icon": "public/dark.png",
   "engines": {
     "vscode": "^1.85.0"

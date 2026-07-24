@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="dark.png" alt="Rudra Coder Logo" width="120"/>
+<img src="https://raw.githubusercontent.com/mayank-dotcom/proto_new_front/main/claw-code-extension/dark.png" alt="Rudra Coder Logo" width="120"/>
 
 # **Rudra Coder**
 
@@ -20,7 +20,7 @@
 
 ## Screenshots
 
-![Rudra Chat Panel](image.png)
+![Rudra Chat Panel](https://raw.githubusercontent.com/mayank-dotcom/proto_new_front/main/claw-code-extension/image.png)
 
 *Rudra Chat — AI-powered code assistant right in your sidebar*
 
@@ -59,7 +59,7 @@ Rudra Coder ships with **7 specialized AI agents**, each tuned for a different t
 
 Draw a UI sketch on the **Rudra Canvas**, attach it to your chat, and the **Frontend Agent** converts it into pixel-perfect, production-ready code.
 
-![Canvas to Code](extension2.png)
+![Canvas to Code](https://raw.githubusercontent.com/mayank-dotcom/proto_new_front/main/claw-code-extension/extension2.png)
 
 *Canvas Feature — Send a sketch and watch Rudra build your UI automatically*
 
